@@ -40,6 +40,7 @@ writes it straight into place.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
@@ -93,6 +94,10 @@ HEDGE = _env_int("FLUD_RETRIEVE_HEDGE", 2)            # extra shares requested
 # store_seg_list)
 SEG_LIST_INLINE_MAX = _env_int("FLUD_SEG_LIST_INLINE_MAX", 16 * 1024)
 SHARE_ATTEMPTS = 3
+# a storage node unreachable this long, over at least NODE_MIN_MISSES checks,
+# is treated as permanently gone (see HolderMonitor.py)
+NODE_GRACE_S = _env_int("FLUD_NODE_GRACE_S", 24 * 3600)
+NODE_MIN_MISSES = 3
 PACK_CACHE_BYTES = 64 * 1024 * 1024
 DIR_RETRIEVE_CONCURRENCY = _env_int("FLUD_DIR_RETRIEVE_CONCURRENCY", 16)
 
@@ -136,7 +141,12 @@ class PublishedNodes:
 
 class SegmentIndex:
     """Local index of segments this node has stored: SI -> descriptor.
-    Lets re-stored/modified files skip segments already on the network."""
+    Lets re-stored/modified files skip segments already on the network.
+
+    Also maps each storage node to the segments it holds shares of, and
+    tracks how long each has been unreachable (see HolderMonitor.py).  Both
+    sides of that mapping are small integers (segments.rowid, holders.num):
+    it has one row per share."""
 
     def __init__(self, metadir):
         self._db = sqlite3.connect(os.path.join(metadir, "segments.db"),
@@ -145,7 +155,87 @@ class SegmentIndex:
         self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.execute("CREATE TABLE IF NOT EXISTS segments ("
                 "si TEXT PRIMARY KEY, descriptor BLOB NOT NULL, stored_at INTEGER)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS holders ("
+                "num INTEGER PRIMARY KEY, nid TEXT UNIQUE NOT NULL, "
+                "down_since REAL, misses INTEGER NOT NULL DEFAULT 0)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS seg_holders ("
+                "num INTEGER, seg INTEGER, PRIMARY KEY (num, seg)) WITHOUT ROWID")
         self._lock = threading.Lock()
+        if self._db.execute("PRAGMA user_version").fetchone()[0] < 1:
+            # index written before the holder tables existed
+            with self._transaction():
+                for seg, blob in self._db.execute(
+                        "SELECT rowid, descriptor FROM segments").fetchall():
+                    self._link(seg, msgpack.unpackb(blob, raw=False))
+                self._db.execute("PRAGMA user_version = 1")
+
+    @contextlib.contextmanager
+    def _transaction(self):
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
+
+    def _link(self, seg, desc):
+        nids = [(nid,) for nid in {sh[2] for sh in desc["shares"]}]
+        self._db.executemany("INSERT OR IGNORE INTO holders (nid) VALUES (?)", nids)
+        self._db.executemany("INSERT OR IGNORE INTO seg_holders "
+                "SELECT num, ? FROM holders WHERE nid=?", [(seg, n[0]) for n in nids])
+
+    def _unlink(self, seg, desc):
+        self._db.executemany("DELETE FROM seg_holders WHERE seg=? AND "
+                "num=(SELECT num FROM holders WHERE nid=?)",
+                [(seg, nid) for nid in {sh[2] for sh in desc["shares"]}])
+
+    def holders(self):
+        """IDs of every node holding shares; forgets nodes that no longer do."""
+        with self._lock:
+            self._db.execute("DELETE FROM holders WHERE NOT EXISTS ("
+                    "SELECT 1 FROM seg_holders s WHERE s.num = holders.num)")
+            return [r[0] for r in self._db.execute("SELECT nid FROM holders")]
+
+    def note_holder(self, nid, up, now):
+        """Records the outcome of one reachability check."""
+        with self._lock:
+            if up:
+                self._db.execute("UPDATE holders SET down_since=NULL, misses=0 "
+                        "WHERE nid=? AND misses>0", (nid,))
+            else:
+                self._db.execute("UPDATE holders SET misses=misses+1, "
+                        "down_since=COALESCE(down_since, ?) WHERE nid=?", (now, nid))
+
+    def would_be_gone(self, nid, now):
+        """Whether one more failed check makes nid count as gone."""
+        with self._lock:
+            return self._db.execute("SELECT 1 FROM holders WHERE nid=? AND "
+                    "misses>=? AND down_since<=?", (nid, NODE_MIN_MISSES - 1,
+                    now - NODE_GRACE_S)).fetchone() is not None
+
+    def gone(self, now=None):
+        """IDs of holders unreachable for longer than the grace period."""
+        now = time.time() if now is None else now
+        with self._lock:
+            return {r[0] for r in self._db.execute("SELECT nid FROM holders "
+                    "WHERE misses>=? AND down_since<=?",
+                    (NODE_MIN_MISSES, now - NODE_GRACE_S))}
+
+    def held_by(self, nids):
+        """Storage indexes of segments with shares on any of these nodes,
+        those on the most of them first."""
+        marks = ",".join("?" * len(nids))
+        with self._lock:
+            return [r[0] for r in self._db.execute(
+                    "SELECT g.si FROM holders h JOIN seg_holders s ON s.num=h.num "
+                    "JOIN segments g ON g.rowid=s.seg WHERE h.nid IN (%s) "
+                    "GROUP BY s.seg ORDER BY COUNT(*) DESC" % marks, list(nids))]
+
+    def has_holder(self, si, nids):
+        desc = self.get(si)
+        return desc is not None and any(sh[2] in nids for sh in desc["shares"])
 
     def get(self, si):
         with self._lock:
@@ -163,9 +253,19 @@ class SegmentIndex:
     def put(self, desc):
         blob = msgpack.packb({k: v for k, v in desc.items() if k != "key"},
                 use_bin_type=True)
-        with self._lock:
-            self._db.execute("INSERT OR REPLACE INTO segments VALUES (?,?,?)",
+        with self._transaction():
+            old = self._db.execute("SELECT rowid, descriptor FROM segments "
+                    "WHERE si=?", (desc["si"],)).fetchone()
+            if old is not None:
+                self._unlink(old[0], msgpack.unpackb(old[1], raw=False))
+            # an upsert, not REPLACE: the rowid must stay the same
+            self._db.execute("INSERT INTO segments VALUES (?,?,?) ON CONFLICT(si) "
+                    "DO UPDATE SET descriptor=excluded.descriptor, "
+                    "stored_at=excluded.stored_at",
                     (desc["si"], blob, int(time.time())))
+            seg = self._db.execute("SELECT rowid FROM segments WHERE si=?",
+                    (desc["si"],)).fetchone()[0]
+            self._link(seg, desc)
 
     def close(self):
         with self._lock:
@@ -204,6 +304,7 @@ class FileStoreState:
         self.index = SegmentIndex(config.metadir)
         self.published_nodes = PublishedNodes(config.metadir)
         self.inflight_segments = {}   # si -> Future(descriptor)
+        self.repairing = set()        # si being repaired
         self.pack_cache = _LRUBytes(PACK_CACHE_BYTES)
         self.pack_fetches = {}        # si -> Future(plaintext)
         self.packer = Packer(node, self)
@@ -1024,28 +1125,54 @@ async def _challenge_share(node, entry, key, length):
 
 
 async def repair_segment(node, desc):
-    """Audits one segment's shares and regenerates any that are missing or
-    corrupt onto other nodes.  No keys needed: k good shares are decoded to
-    ciphertext and re-encoded, reproducing exactly the lost share numbers.
-    Returns (lost, repaired)."""
+    """Audits one segment's shares and regenerates any that are missing,
+    corrupt, or on a node that is gone onto other nodes.  No keys needed: k
+    good shares are decoded to ciphertext and re-encoded, reproducing
+    exactly the lost share numbers.
+
+    Shares on a node that is unreachable but still within its grace period
+    are left alone (it is probably rebooting), unless half of the segment's
+    loss tolerance is already used up.  Returns (lost, repaired)."""
     st = state(node)
+    si = desc["si"]
+    if si in st.repairing:
+        return 0, 0
+    st.repairing.add(si)
+    try:
+        # the caller's copy may predate another repair
+        return await _repair_segment(node, st, st.index.get(si) or desc)
+    finally:
+        st.repairing.discard(si)
+
+
+async def _repair_segment(node, st, desc):
+    from flud.protocol.FludCommUtil import BadRequestException, NotFoundException
     config = node.config
+    gone = st.index.gone()
     length = _share_len(desc)
     k, n = desc["k"], desc["n"]
 
     async def _check(share):
         shnum, key, nid = share
+        if nid in gone:
+            return share, "lost"
         try:
             entry = await resolve_node(node, nid)
-            return share, await _challenge_share(node, entry, key, length)
+            ok = await _challenge_share(node, entry, key, length)
+            return share, "ok" if ok else "lost"
+        except (NotFoundException, BadRequestException):
+            return share, "lost"
         except Exception:
-            return share, False
+            return share, "unreachable"
 
     with _stage("audit"):
         results = await asyncio.gather(*(_check(sh) for sh in desc["shares"]))
-    good = [sh for sh, ok in results if ok]
+    good = [sh for sh, status in results if status == "ok"]
     good_nums = {sh[0] for sh in good}
     missing = [i for i in range(n) if i not in good_nums]
+    if len(good_nums) >= k + (n - k + 1) // 2:
+        waiting = {sh[0] for sh, status in results if status == "unreachable"}
+        missing = [i for i in missing if i not in waiting]
     if not missing:
         return 0, 0
     FileOpMetrics.incr("shares_lost", len(missing))
@@ -1054,17 +1181,19 @@ async def repair_segment(node, desc):
                 desc["si"][:12], len(good_nums), k)
         return len(missing), 0
     # fetch k good shares and rebuild the ciphertext
-    shares = []
-    for shnum, key, nid in good:
-        if len(shares) >= k:
-            break
+    async def _fetch(share):
         try:
-            entry = await resolve_node(node, nid)
-            data = await _get_share(node, entry, key)
-            if codec.verify_share(data, key):
-                shares.append(data)
+            data = await _get_share(node, await resolve_node(node, share[2]), share[1])
+            return data if codec.verify_share(data, share[1]) else None
         except Exception:
-            continue
+            return None
+
+    shares = []
+    sources = list(good)
+    while len(shares) < k and sources:
+        want = k - len(shares)
+        batch, sources = sources[:want], sources[want:]
+        shares += [d for d in await asyncio.gather(*map(_fetch, batch)) if d is not None]
     if len(shares) < k:
         return len(missing), 0
     ciphertext = await asyncio.to_thread(codec.erasure_decode, shares)
@@ -1073,26 +1202,35 @@ async def repair_segment(node, desc):
     # back to nodes that passed the audit, and only then to the ones that
     # just failed it (a node that lost a share is suspect)
     holders = {sh[2] for sh in good}
-    failed = {sh[2] for sh, ok in results if not ok} - holders
-    candidates = candidate_nodes(config, n)
+    failed = ({sh[2] for sh, status in results if status != "ok"} | gone) - holders
+    # ask for enough that holders and failed nodes can't crowd out the rest
+    candidates = candidate_nodes(config, 2 * n + len(failed))
     ids = lambda nd: "%064x" % int(nd[2])
     fresh = ([nd for nd in candidates if ids(nd) not in holders | failed]
              or [nd for nd in candidates if ids(nd) not in failed]
              or candidates)
     placed = []
+    used = set()
     for i, shnum in enumerate(missing):
         data = regenerated[shnum]
         key = codec.share_key(data)
-        for entry in fresh[i % len(fresh):] + fresh[:i % len(fresh)]:
+        rotated = fresh[i % len(fresh):] + fresh[:i % len(fresh)]
+        for entry in sorted(rotated, key=lambda nd: ids(nd) in used):
             try:
                 await _put_share(node, entry, key, data)
-                placed.append([shnum, key, "%064x" % int(entry[2])])
+                placed.append([shnum, key, ids(entry)])
+                used.add(ids(entry))
                 break
             except Exception:
                 continue
-    new_desc = dict(desc)
-    new_desc["shares"] = sorted(good + placed)
-    st.index.put(new_desc)
+    if placed:
+        # shares still waited for, or not placed anywhere this time, keep
+        # their old location
+        have = good_nums | {sh[0] for sh in placed}
+        kept = [sh for sh in desc["shares"] if sh[0] not in have]
+        new_desc = dict(desc)
+        new_desc["shares"] = sorted(good + placed + kept)
+        st.index.put(new_desc)
     FileOpMetrics.incr("shares_repaired", len(placed))
     logger.info("segment %s: %d shares lost, %d repaired", desc["si"][:12],
             len(missing), len(placed))

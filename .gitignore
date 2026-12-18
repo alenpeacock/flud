@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# build output
+/dist/
+/build/
+*.egg-info/
+
+# benchmark logs (the JSON results are not ignored)
+/dht-benchmark-runs/**/*.log
+/dht-benchmark-runs/**/*.out
+
+# macOS
+.DS_Store

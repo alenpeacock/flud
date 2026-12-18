@@ -196,13 +196,33 @@ Pipeline depth is bounded, and no temp files are written on the client.
   each list chunk is cached in `metadir/seglists/`, so normal retrieves
   and republishes don't fetch it. Before this, any file over about
   100 MB failed to store at 10-of-16, and over about 50 MB at 15-of-30.
-- **Time to notice a loss is the weak point.** The repair loop audits a
-  random sample of `FLUD_REPAIR_SAMPLE` = 32 segments every
-  `FLUD_REPAIR_INTERVAL_S` = 1 hour, so on a large backup it can take a
-  long time to reach every segment a dead node held. The obvious next
-  step is to trigger repair from membership: when the address book marks
-  a node as gone beyond a grace period, repair every segment that has a
-  share on it (the segment index would need a node → segments lookup).
+- **Disappeared nodes are noticed directly** (`HolderMonitor.py`). Each
+  node pings every node holding its shares every
+  `FLUD_HOLDER_CHECK_INTERVAL_S` = 10 minutes: one small request per
+  holder, however many shares it has. A holder unreachable for
+  `FLUD_NODE_GRACE_S` = 24 hours, over at least 3 checks, counts as gone,
+  and every segment with a share there is repaired, those missing the
+  most shares first, `FLUD_REPAIR_CONCURRENCY` = 4 at a time.
+  - The segment index maps holders to segments, and persists how long each
+    holder has been down.
+  - If no holder answers, the round is ignored: the problem is probably
+    local. Before a node is written off, the DHT is asked whether it has
+    moved to another address.
+  - When the repairs finish, records are republished at once, so a
+    disaster recovery sees the new locations.
+- Within the grace period, the random audit also leaves an unreachable
+  node's shares alone. The exception is a segment that has used up more
+  than half of its loss tolerance (on 15-of-30, fewer than 23 good
+  shares), which is repaired immediately. Shares that a reachable node
+  has lost or corrupted are always repaired as soon as an audit finds
+  them.
+- The random audit (`FLUD_REPAIR_SAMPLE` = 32 segments every
+  `FLUD_REPAIR_INTERVAL_S` = 1 hour) is still the only way to notice a
+  node that stays up but loses or corrupts shares, and is slow to cover a
+  large backup.
+- After a disaster recovery the segment index starts empty, so a recovered
+  node doesn't monitor or repair its old segments until the files are
+  stored again.
 
 **Convergent dedup at segment granularity.**
 - Unchanged segments of a re-stored or modified file are found in the

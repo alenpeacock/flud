@@ -64,6 +64,7 @@ class FludNode(object):
         self._use_async_server = True
         self._async_tasks = []
         self._background_dht_tasks = set()
+        self._republish_wake = asyncio.Event()
         self.dht_cache = _TTLCache(_default_cache_ttl_seconds())
 
     def _initLogger(self):
@@ -83,12 +84,20 @@ class FludNode(object):
         # to publish), then periodically
         delay = min(REPUBLISH_TIME, REPUBLISH_INITIAL_DELAY)
         while True:
-            await asyncio.sleep(delay)
+            try:
+                await asyncio.wait_for(self._republish_wake.wait(), delay)
+            except asyncio.TimeoutError:
+                pass
+            self._republish_wake.clear()
             delay = REPUBLISH_TIME
             try:
                 await self._republish_owned_values()
             except Exception:
                 self.logger.exception("DHT republish cycle failed")
+
+    def republish_soon(self):
+        """Runs the next republish cycle now (call on the node's runtime)."""
+        self._republish_wake.set()
 
     async def _republish_owned_values(self):
         """Periodically re-publishes the DHT values this node owns, so
@@ -147,9 +156,11 @@ class FludNode(object):
                 self.logger.exception("repair cycle failed")
 
     def _schedule_async_tasks(self):
+        from flud.HolderMonitor import holder_loop
         from flud.protocol.Membership import gossip_loop
         self._async_tasks.append(self.async_runtime.submit(gossip_loop(self)))
         self._async_tasks.append(self.async_runtime.submit(self._async_repair_loop()))
+        self._async_tasks.append(self.async_runtime.submit(holder_loop(self)))
         self._async_tasks.append(self.async_runtime.submit(self._async_sync_loop()))
         self._async_tasks.append(self.async_runtime.submit(self._async_republish_loop()))
 

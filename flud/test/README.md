@@ -51,6 +51,7 @@ Transport, storage pipeline and membership:
 ```sh
 poetry run pytest -vv flud/test/test_rpc_native.py          # RPC transport
 poetry run pytest -vv flud/test/test_filestore_native.py    # v3 storage pipeline + repair
+poetry run pytest -vv flud/test/test_holder_monitor_native.py  # noticing and repairing lost nodes
 poetry run pytest -vv flud/test/test_membership_native.py   # gossip, one-hop, batching
 ```
 

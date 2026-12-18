@@ -6,13 +6,7 @@ import sys
 import threading
 import time
 
-try:
-    import aiohttp
-except Exception:  # pragma: no cover - optional at runtime
-    aiohttp = None
-
 logger = logging.getLogger("flud.async_runtime")
-httplogger = logging.getLogger("flud.async_http")
 
 
 def _diag_enabled():
@@ -75,12 +69,23 @@ class AsyncRuntime:
             task = asyncio.create_task(coro)
 
             def _copy_result(done_task):
-                try:
-                    future.set_result(done_task.result())
-                except Exception as exc:
+                if future.done():
+                    return
+                if done_task.cancelled():
+                    future.cancel()
+                    return
+                exc = done_task.exception()
+                if exc is not None:
                     future.set_exception(exc)
+                else:
+                    future.set_result(done_task.result())
+
+            def _propagate_cancel(fut):
+                if fut.cancelled() and not task.done():
+                    task.cancel()
 
             task.add_done_callback(_copy_result)
+            future.add_done_callback(_propagate_cancel)
             return future
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
 
@@ -97,55 +102,3 @@ class AsyncRuntime:
 
     def in_runtime_thread(self):
         return self._thread_id is not None and threading.get_ident() == self._thread_id
-
-
-class AsyncHTTPClient:
-    def __init__(self, runtime):
-        self.runtime = runtime
-        self._session = None
-        self._session_lock = None
-
-    async def _get_session(self):
-        if aiohttp is None:
-            raise RuntimeError("aiohttp is not available")
-        if self._session_lock is None:
-            self._session_lock = asyncio.Lock()
-        async with self._session_lock:
-            if self._session is None or self._session.closed:
-                connector_kwargs = dict(
-                    limit=80,
-                    limit_per_host=20,
-                    ttl_dns_cache=300,
-                    force_close=True,
-                )
-                if sys.version_info < (3, 14, 3):
-                    connector_kwargs["enable_cleanup_closed"] = True
-                connector = aiohttp.TCPConnector(**connector_kwargs)
-                self._session = aiohttp.ClientSession(connector=connector)
-            return self._session
-
-    async def request(self, method, url, **kwargs):
-        session = await self._get_session()
-        start = time.monotonic()
-        if _diag_enabled():
-            httplogger.warning("request start %s %s", method, url)
-        try:
-            response = await session.request(method, url, **kwargs)
-        except Exception:
-            httplogger.exception("request failed %s %s", method, url)
-            raise
-        if _diag_enabled():
-            httplogger.warning("request ready %s %s -> %s in %.3fs",
-                    method, url, response.status, time.monotonic() - start)
-        return response
-
-    async def _close(self):
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
-        self._session = None
-
-    def close(self):
-        if self.runtime.loop is None:
-            return
-        future = self.runtime.submit(self._close())
-        future.result(timeout=5.0)

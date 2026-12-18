@@ -208,7 +208,7 @@ def test_manifest_tree_disaster_recovery(flud_node):
         assert config._manifest_get_root_sync() is None
 
         recovered = await fileops.retrieve_manifest(flud_node)
-        assert recovered["fmt"] == 2
+        assert recovered["fmt"] == 3
         assert recovered["root"] == root_before
 
         return [
@@ -346,28 +346,60 @@ def test_manifest_tree_migrates_old_flat_manifest(tmp_path, monkeypatch):
 
 # --- legacy read (old-format bare-CAS pointer still recoverable) ---------
 
-def test_manifest_tree_reads_legacy_bare_cas_format(flud_node):
+def test_root_pointer_rejects_unsigned_forged_and_stale_writes(flud_node):
+    """The manifest root pointer lives under the node's own ID.  Storage
+    nodes only accept a pointer signed by the key matching that ID, never
+    let an unsigned write replace a signed pointer, and never accept an
+    older sequence number (no rollback)."""
+    from flud.identity import NodeIdentity
+    from flud.protocol.Publisher import make_root_pointer
+
     node = flud_node
     config = node.config
+    key = int(config.nodeID, 16)
 
     async def _scenario():
-        # Publish an old-format bare-CAS value directly under this node's
-        # own DHT key, bypassing UpdateManifest entirely (simulating a
-        # manifest published before the tree-format migration).
-        legacy_key = fencode(123456789)
-        await node.client.k_store(int(config.nodeID, 16), legacy_key)
+        # unsigned garbage under our ID isn't a manifest
+        await node.client.k_store(key, fencode(123456789))
+        with pytest.raises(LookupError):
+            await fileops.retrieve_manifest(node)
 
-        # RetrieveManifest should recognize this isn't the new {"fmt":2,...}
-        # shape and fall back to the legacy retrieve_file() path -- which
-        # will fail here (no such block actually stored), but critically it
-        # must attempt the LEGACY path, not misinterpret the bare key as a
-        # new-format pointer.
-        result = await fileops.retrieve_manifest(node)
-        return result
+        await config.updateManifest("/r/f.txt", (b"sKr", 1))
+        published = await fileops.update_manifest(node)
+        assert published["fmt"] == 3
+        good = config.manifest_cas
 
-    result = _run(_scenario())
-    # The legacy retrieval path was taken (it fails because no such block
-    # was ever really stored -- this test only asserts dispatch, not a
-    # successful legacy recovery, since that would require a real
-    # pre-migration blob on the network).
-    assert isinstance(result, Exception)
+        # an unsigned overwrite of the signed pointer is refused
+        with pytest.raises(Exception):
+            await node.client.k_store(key, fencode(42))
+        # a pointer signed by some other identity is refused
+        forged = make_root_pointer(NodeIdentity.generate(), good["seq"] + 1, b"x")
+        with pytest.raises(Exception):
+            await node.client.k_store(key, forged)
+        # a correctly signed but older pointer is refused (no rollback)
+        stale = make_root_pointer(config.identity, good["seq"] - 1, good["root"])
+        with pytest.raises(Exception):
+            await node.client.k_store(key, stale)
+        # the real pointer is intact and still recovers the manifest
+        node.dht_cache._store.clear()
+        recovered = await fileops.retrieve_manifest(node)
+        return recovered
+
+    recovered = _run(_scenario())
+    assert recovered["fmt"] == 3
+
+
+def test_manifest_db_tolerates_concurrent_thread_access(flud_node):
+    """Regression: GETM stores a whole tree level in parallel, each via
+    asyncio.to_thread on the shared sqlite connection -- which raised
+    sqlite3.InterfaceError until access was serialized."""
+    config = flud_node.config
+
+    async def _scenario():
+        nodes = [{"meta": {"i": i}, "children": {}} for i in range(200)]
+        hashes = await asyncio.gather(*(config.putManifestNode(n) for n in nodes))
+        got = await asyncio.gather(*(config.getManifestNode(h) for h in hashes))
+        return nodes, got
+
+    nodes, got = _run(_scenario())
+    assert got == nodes

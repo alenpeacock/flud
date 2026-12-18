@@ -113,19 +113,13 @@ def flud_target(flud_node, flud_host):
     return FludTarget(host=host, port=port, node=flud_node, nku=nku)
 
 
-@pytest.fixture(scope="session")
-def flud_cluster(tmp_path_factory):
-    pytest.importorskip("Cryptodome.Cipher")
+def _start_cluster(tmp_path, cluster_size, base_port):
     from flud.protocol.FludCommUtil import getCanonicalIP
     from flud.test._standalone import start_test_node
 
-    cluster_size = 12
-    base_port = 18080
-    tmp_path = tmp_path_factory.mktemp("flud-cluster")
     homes = [tmp_path / f".flud{i}" for i in range(cluster_size)]
     nodes = []
     host = getCanonicalIP("127.0.0.1")
-
     try:
         with _fludhome(homes[0]):
             gateway = start_test_node(base_port)
@@ -145,16 +139,38 @@ def flud_cluster(tmp_path_factory):
         client = nodes[-1]
         for peer in nodes[:-1]:
             asyncio.run(client.client.get_id(host, peer.config.port))
-        yield FludCluster(
-            host=host,
-            port=gateway.config.port,
-            gateway=gateway,
-            client=client,
-            nodes=nodes,
-        )
+    except Exception:
+        _stop_nodes(nodes)
+        raise
+    return FludCluster(host=host, port=gateway.config.port, gateway=gateway,
+            client=client, nodes=nodes)
+
+
+def _stop_nodes(nodes):
+    for node in reversed(nodes):
+        try:
+            node.stop()
+        except Exception:
+            pass
+
+
+@pytest.fixture(scope="session")
+def flud_cluster(tmp_path_factory):
+    pytest.importorskip("Cryptodome.Cipher")
+    cluster = _start_cluster(tmp_path_factory.mktemp("flud-cluster"), 12, 18080)
+    try:
+        yield cluster
     finally:
-        for node in reversed(nodes):
-            try:
-                node.stop()
-            except Exception:
-                pass
+        _stop_nodes(cluster.nodes)
+
+
+@pytest.fixture
+def fresh_cluster(tmp_path):
+    """A private 8-node cluster for tests that kill nodes or otherwise
+    can't share the session cluster."""
+    pytest.importorskip("Cryptodome.Cipher")
+    cluster = _start_cluster(tmp_path, 8, 18200)
+    try:
+        yield cluster
+    finally:
+        _stop_nodes(cluster.nodes)

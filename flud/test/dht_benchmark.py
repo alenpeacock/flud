@@ -493,7 +493,9 @@ def _build_parser():
     parser.add_argument("--key-count", type=int, default=300)
     parser.add_argument("--warmup-ops", type=int, default=150)
     parser.add_argument("--timeout", type=float, default=60.0)
-    parser.add_argument("--alpha", type=int, default=3)
+    parser.add_argument("--alpha", type=int, default=None,
+            help="lookup concurrency (default: automatic -- one-hop routing "
+                 "when the membership view is large enough, else 3)")
     parser.add_argument("--alpha-mode", choices=["fixed", "adaptive"], default="fixed")
     parser.add_argument("--value-policy", choices=["first", "majority", "quorum"], default="first")
     parser.add_argument(

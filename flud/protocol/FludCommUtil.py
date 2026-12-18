@@ -8,7 +8,9 @@ import logging, socket
 import inspect
 
 from flud.FludExceptions import FludException
-from flud.FludCrypto import FludRSA
+import functools
+
+from flud.identity import PeerKey
 
 
 """
@@ -42,102 +44,76 @@ i = 0
 Some utility functions used by both client and server.
 """
 def updateNodes(client, config, nodes):
+    """Records nodes learned from a peer's response.  Each entry is
+    (host, port, id, pubkey_hex); the ID is checked against the key."""
     if nodes and not isinstance(nodes, list) and not isinstance(nodes, tuple):
         raise TypeError("updateNodes must be called with node list, tuple,"
                 " or kData dict")
-    logger.debug("updateNodes(%s)" % nodes)
     for i in nodes:
         host = i[0]
         port = i[1]
         nID = i[2]
-        nKu = FludRSA.importPublicKey(i[3])
-        updateNode(client, config, host, port, nKu, nID)
+        try:
+            nKu = PeerKey.from_wire(i[3])
+        except (TypeError, ValueError):
+            logger.info("ignoring node entry with bad key: %r", (i,))
+            continue
+        try:
+            # third-party reports never overwrite an address we already
+            # have for a node -- only direct, authenticated contact does
+            updateNode(client, config, getCanonicalIP(host), port, nKu, nID,
+                    authoritative=False)
+        except ValueError as exc:
+            # an entry whose ID doesn't match its key: someone is lying
+            logger.info("ignoring node entry: %s", exc)
 
-updateNodePendingGETID = {}
-def updateNode(client, config, host, port, nKu=None, nID=None):
+def updateNode(client, config, host, port, nKu=None, nID=None,
+        authoritative=True):
     """
     Updates this node's view of the given node.  This includes updating
-    the known-nodes record, trust, and routing table information
+    the known-nodes record, trust, and routing table information.
+
+    With the authenticated transport every peer we talk to is identified by
+    its key, so nKu is normally present.  If only an ID is known and the
+    node isn't in config.nodes, it's simply not recorded (it will be when
+    we next hear from it) -- previously this fired a background GETID round
+    trip for every such responder.
     """
-    def updateNodeFail(failure, host, port):
-        logging.getLogger('flud').log(logging.INFO,
-                "couldn't get nodeID from %s:%d: %s" % (host, port, failure))
-
-    def callUpdateNode(nKu, client, config, host, port, nID):
-        return updateNode(client, config, host, port, nKu, nID)
-
     if isinstance(nID, int):
         nID = "%064x" % nID
-
     if nKu is None:
-        #print "updateNode, no nKu"
-        if nID is None:
-            future = client.node.async_runtime.submit(client.get_id(host, port))
-            future.add_done_callback(
-                    lambda done: _handle_get_id(
-                        done, client, config, host, port, nID))
+        if nID is not None and nID in config.nodes:
+            nKu = PeerKey.from_wire(config.nodes[nID]['Ku'])
         else:
-            #print "updateNode, no nKu but got a nID"
-            if nID in config.nodes:
-                return updateNode(client, config, host, port, 
-                        FludRSA.importPublicKey(config.nodes[nID]['Ku']), nID)
-            elif nID in updateNodePendingGETID:
-                pass
-            else:
-                #print "updateNode, sending GETID"
-                updateNodePendingGETID[nID] = True
-                future = client.node.async_runtime.submit(
-                        client.get_id(host, port))
-                future.add_done_callback(
-                        lambda done: _handle_get_id(
-                            done, client, config, host, port, nID))
-    elif isinstance(nKu, FludRSA):
-        #print "updateNode with nKu"
-        if nID in updateNodePendingGETID:
-            del updateNodePendingGETID[nID]
-        if nID == None:
-            nID = nKu.id()
-        elif nID != nKu.id():
-            raise ValueError("updateNode: given nID doesn't match given nKu."
-                    " '%s' != '%s'" % (nID, nKu.id()))
-            # XXX: looks like an imposter -- instead of raising, mark host:port
-            # pair as bad (trust-- on host:port alone, since we don't know id).
-        if (nID in config.nodes) == False:
-            config.addNode(nID, host, port, nKu)
-        # XXX: trust
-        # routing
-        node = (host, port, int(nID, 16), nKu.exportPublicKey()['n'])
-        replacee = config.routing.updateNode(node)
-        #logger.info("knownnodes now: %s" % config.routing.knownNodes())
-        #print "knownnodes now: %s" % config.routing.knownNodes()
-        if replacee != None:
-            logging.getLogger('flud').info(
-                    "determining if replacement in ktable is needed")
-            replaceNode(None, config.routing, replacee, node)
-    else:
-        #print "updateNode nKu=%s, type=%s" % (nKu, type(nKu))
-        logging.getLogger('flud').warn( 
-                "updateNode can't update without a public key or nodeID")
-        frame = inspect.currentframe()
-        # XXX: try/except here for debugging only
-        try:
-            stack = inspect.stack()
-            for i in stack:
-                print("from %s:%d" % (i[1], i[2]))
-        except:
-            print("couldn't get stack trace")
-        raise ValueError("updateNode needs an nKu of type FludRSA"
-            " (received %s) or an nID of type long or str (received %s)" 
-            % (type(nKu), type(nID)))
-        # XXX: should really make it impossible to call without one of these...
-
-    def _handle_get_id(done_future, client, config, host, port, nID):
-        try:
-            remote_nKu = done_future.result()
-        except Exception as exc:
-            updateNodeFail(exc, host, port)
             return
-        callUpdateNode(remote_nKu, client, config, host, port, nID)
+    if not isinstance(nKu, PeerKey):
+        nKu = PeerKey.from_wire(nKu)
+    if nID is None:
+        nID = nKu.id()
+    elif nID != nKu.id():
+        raise ValueError("updateNode: given nID doesn't match given nKu."
+                " '%s' != '%s'" % (nID, nKu.id()))
+    # (a node may record itself: a standalone node stores blocks locally,
+    # as it always has)
+    if nID not in config.nodes:
+        config.addNode(nID, host, port, nKu)
+    else:
+        rec = config.nodes[nID]
+        if rec.get('host') != host or int(rec.get('port', 0)) != int(port):
+            if not authoritative:
+                host, port = rec['host'], rec['port']
+            else:
+                rec['host'] = host
+                rec['port'] = port
+    node = (host, int(port), int(nID, 16), nKu.wire())
+    book = getattr(getattr(client, "node", None), "address_book", None)
+    if book is not None:
+        book.seen(nID, host, int(port), nKu.wire(), direct=authoritative)
+    replacee = config.routing.updateNode(node)
+    if replacee is not None:
+        logging.getLogger('flud').info(
+                "determining if replacement in ktable is needed")
+        replaceNode(None, config.routing, replacee, node)
 
 def replaceNode(error, routing, replacee, replacer):
     routing.replaceNode(replacee, replacer) 
@@ -161,6 +137,7 @@ def requireParams(request, paramNames):
             raise Exception("missing parameter '"+i+"'") #XXX: use cust Exc
     return params
 
+@functools.lru_cache(maxsize=4096)
 def getCanonicalIP(IP):
     # Preserve loopback targets as loopback. Rewriting localhost to the
     # machine FQDN can point at a non-listening interface (for example Mac.lan).

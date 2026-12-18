@@ -98,7 +98,9 @@ def test_native_retrieve_not_found(flud_target, primitive_failure_data):
 
 
 def test_native_retrieve_illegal_path(flud_target, primitive_failure_data):
-    with pytest.raises(NotFoundException):
+    # a key with path separators is rejected outright (the HTTP server used
+    # to report it as not-found only because its router didn't match it)
+    with pytest.raises((NotFoundException, BadRequestException)):
         _run(
             flud_target.node.client.retrieve(
                 os.path.join("somedir", primitive_failure_data.small_key),
@@ -170,7 +172,7 @@ def test_native_verify_bad_key(flud_target, stored_small_file):
 
 def test_native_delete_bad_key(flud_target, primitive_failure_data):
     bad_key = os.path.join("somedir", primitive_failure_data.large_key)
-    with pytest.raises(NotFoundException):
+    with pytest.raises((NotFoundException, BadRequestException)):
         _run(
             flud_target.node.client.delete(
                 bad_key,

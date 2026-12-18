@@ -14,13 +14,7 @@ import flud.FludFileOperations as fileops
 from flud.test._primitive_data import create_case_file
 
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.filterwarnings(
-        "ignore:unread_data\\(\\) is deprecated and will be removed in future releases "
-        "\\(#3260\\):DeprecationWarning:aiohttp\\.multipart"
-    ),
-]
+pytestmark = [pytest.mark.integration]
 
 
 @dataclass
@@ -146,3 +140,39 @@ def test_native_fileops_same_path_double_store(flud_cluster, fileop_cases):
 
     assert _manifest_has_all(node.config, [path])
     _assert_round_trip(node, path)
+
+
+# --- retrieve hygiene (per-operation work dirs, share verification) -----
+
+def test_native_fileops_concurrent_retrieve_of_identical_and_distinct_files(flud_cluster):
+    """Regression for the concurrent-retrieve race: the original retrieve
+    downloaded shares and wrote rec1/rec2/rec3 intermediates under shared,
+    content-derived names in clientdir, so concurrent retrieves of files
+    sharing content deleted each other's shares mid-decode.  Retrieval now
+    decodes in memory and writes each file once, via a private temp file."""
+    node = flud_cluster.client
+    case_dir = Path(tempfile.mkdtemp(prefix="ffcr-", dir="/tmp"))
+    try:
+        base = create_case_file(case_dir, 40000, "conc-base").path
+        copies = []
+        for i in range(3):
+            dup = "%s.copy%d" % (base, i)
+            shutil.copy(base, dup)
+            copies.append(dup)
+        distinct = [create_case_file(case_dir, 20000 + i, "conc-%d" % i).path
+                    for i in range(3)]
+        paths = [base] + copies + distinct
+        expected = {p: _crc32(p) for p in paths}
+        _store_many(node, paths)
+        for p in paths:
+            os.remove(p)
+        results = _gather([fileops.retrieve_filename(node, p) for p in paths])
+        assert len(results) == len(paths)
+        for p in paths:
+            assert os.path.exists(p), p
+            assert _crc32(p) == expected[p], p
+        # no leaked temp files
+        leftovers = [d for d in os.listdir(case_dir) if d.startswith(".flud-rtrv-")]
+        assert leftovers == []
+    finally:
+        shutil.rmtree(case_dir, ignore_errors=True)

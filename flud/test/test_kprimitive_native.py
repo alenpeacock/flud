@@ -136,6 +136,15 @@ def test_native_k_find_value_cache_hit_skips_network_round_trip(monkeypatch, flu
         return await real_send_k_find_value(*args, **kwargs)
 
     monkeypatch.setattr(dht_primitives, "send_k_find_value", _counting_send_k_find_value)
+    # a node holding its own replica answers from local storage (no RPC to
+    # itself); count that lookup too, so "no further lookups" stays checkable
+    real_local = dht_primitives._local_find_value
+
+    def _counting_local(*args, **kwargs):
+        call_count["n"] += 1
+        return real_local(*args, **kwargs)
+
+    monkeypatch.setattr(dht_primitives, "_local_find_value", _counting_local)
 
     first = _run(flud_target.node.client.k_find_value(KEY))
     assert call_count["n"] >= 1
@@ -144,7 +153,7 @@ def test_native_k_find_value_cache_hit_skips_network_round_trip(monkeypatch, flu
     second = _run(flud_target.node.client.k_find_value(KEY))
     assert _decode_if_needed(second) == TESTVAL
     assert first == second
-    # A cache hit must not issue any further network requests.
+    # A cache hit must not issue any further lookups (local or network).
     assert call_count["n"] == calls_after_first
 
 

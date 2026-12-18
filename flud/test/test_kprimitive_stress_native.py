@@ -63,7 +63,8 @@ async def _gather_stage(awaitables, timeout):
 
 
 def _public_key_fingerprint(key):
-    return (int(key.n), int(key.e))
+    # peer identities are Ed25519 PeerKeys (formerly RSA n/e pairs)
+    return key.wire()
 
 
 def _decode_if_needed(value):

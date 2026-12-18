@@ -5,18 +5,16 @@ under the terms of the GNU General Public License (the GPL), version 3.
 Primitive client DHT protocol
 """
 import os, time, logging, asyncio, socket
-from http import HTTPStatus
 import flud.FludkRouting as FludkRouting
-from flud.fencode import fencode
+from flud.fencode import fencode, fdecode
 from flud.async_runtime import maybe_await
 from flud.FludConfig import TrustDeltas
-from .ClientPrimitives import _normalize_headers
 from .FludCommUtil import *
+from .PeerStats import (DHT_MAX_ATTEMPTS, RpcTimer, dht_timeout,
+        retry_delay)
+from .rpc import RpcConnectionError
+from .RpcHandlers import node_from_wire
 
-try:
-    import aiohttp
-except Exception:  # pragma: no cover - aiohttp is optional at runtime
-    aiohttp = None
 
 
 logger = logging.getLogger("flud.client.dht")
@@ -108,6 +106,19 @@ def _track_background_task(node, task):
     return task
 
 
+def _reap(task):
+    # lookups return as soon as they have an answer; RPCs still in flight
+    # are cancelled, and their outcome must still be collected so asyncio
+    # doesn't log "exception was never retrieved"
+    if not task.cancelled():
+        task.exception()
+
+
+def _abandon(in_flight):
+    for task in list(in_flight):
+        task.cancel()
+
+
 def _spawn_background(node, coro):
     return _track_background_task(node, asyncio.create_task(coro))
 
@@ -130,45 +141,62 @@ def _operation_trace(metrics, op_type, **context):
     return metrics
 
 
-async def _send_k_find_node(node, host, port, key, command_name="nodes", metrics=None):
-    if aiohttp is None:
-        raise RuntimeError("aiohttp not available for async DHT request")
-    host = getCanonicalIP(host)
-    headers = {'Fludprotocol': PROTOCOL_VERSION, 'User-Agent': 'FludClient'}
-    Ku = node.config.Ku.exportPublicKey()
-    url = ('http://%s:%d/%s/%s?nodeID=%s&Ku_e=%s&Ku_n=%s&port=%s') % (
-            host, port, command_name, fencode(key), node.config.nodeID,
-            Ku['e'], Ku['n'], node.config.port)
-    timeoutcount = 0
+async def _dht_call(node, host, port, method, args, metrics=None):
+    """Issues one DHT RPC over the node's persistent peer connection, with
+    an RTT-derived timeout and the PeerStats retry policy.  Returns
+    (result, peer_key)."""
+    attempt = 0
     while True:
+        attempt += 1
         try:
             if metrics:
                 metrics.record_rpc_attempt()
-            timeout = aiohttp.ClientTimeout(total=kprimitive_to)
-            resp = await node.async_http.request(
-                    "GET", url,
-                    headers=_normalize_headers(headers),
-                    timeout=timeout)
-            try:
-                status = resp.status
-                body = await resp.text()
-            finally:
-                resp.release()
-            if status != HTTPStatus.OK:
-                raise RuntimeError(
-                        "%s FAILED from %s:%d: received status %s, '%s'"
-                        % (command_name, host, port, status, body))
-            response = eval(body)
-            nID = int(response['id'], 16)
-            updateNode(node.client, node.config, host, port, None, nID)
-            updateNodes(node.client, node.config, response['k'])
-            return response
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            if metrics:
-                metrics.record_rpc_failure(timed_out=_is_timeout_error(exc))
-            timeoutcount += 1
-            if timeoutcount >= MAXTIMEOUTS:
-                raise socket.error(str(exc))
+            timeout = dht_timeout(node, host, port)
+            with RpcTimer(node, host, port):
+                conn = await node.peers.get(host, port)
+                result = await conn.call(method, args, timeout=timeout)
+            return result, conn.peer_key
+        except RpcConnectionError as exc:
+            node.peers._drop_addr(host, port)
+            book = getattr(node, "address_book", None)
+            if book is not None:
+                book.failed_addr(host, port)
+            failure = exc
+        except asyncio.TimeoutError as exc:
+            failure = exc
+        if metrics:
+            metrics.record_rpc_failure(timed_out=_is_timeout_error(failure))
+        delay = retry_delay(failure, attempt, DHT_MAX_ATTEMPTS)
+        if delay is None:
+            raise socket.error("%s to %s:%s failed: %s" % (method, host, port,
+                    failure or failure.__class__.__name__))
+        await asyncio.sleep(delay)
+
+
+def _nodes_response(node, host, port, result, peer_key):
+    """Converts a wire find_node/find_value response into the
+    {'id': hex, 'k': [(host, port, id_int, pubhex), ...]} shape the lookup
+    code uses, and records what we learned."""
+    responder = peer_key.int_id()
+    nodes = []
+    for w in result.get("k", []):
+        entry = node_from_wire(w)
+        if not entry[0]:
+            if entry[2] != responder:
+                continue
+            # the responder's own entry: use the address we reached it at
+            entry = (host, port) + entry[2:]
+        nodes.append(entry)
+    updateNode(node.client, node.config, host, port, peer_key)
+    updateNodes(node.client, node.config, nodes)
+    return {'id': result.get("id", peer_key.id()), 'k': nodes}
+
+
+async def _send_k_find_node(node, host, port, key, command_name="nodes", metrics=None):
+    host = getCanonicalIP(host)
+    result, peer_key = await _dht_call(node, host, port, "find_node",
+            {"key": "%x" % key}, metrics)
+    return _nodes_response(node, host, port, result, peer_key)
 
 
 async def send_k_find_value(node, host, port, key, metrics=None):
@@ -178,49 +206,13 @@ async def send_k_find_value(node, host, port, key, metrics=None):
 
 
 async def _send_k_find_value(node, host, port, key, metrics=None):
-    if aiohttp is None:
-        raise RuntimeError("aiohttp not available for async DHT request")
     host = getCanonicalIP(host)
-    headers = {'Fludprotocol': PROTOCOL_VERSION, 'User-Agent': 'FludClient'}
-    Ku = node.config.Ku.exportPublicKey()
-    url = ('http://%s:%d/meta/%s?nodeID=%s&Ku_e=%s&Ku_n=%s&port=%s') % (
-            host, port, fencode(key), node.config.nodeID,
-            Ku['e'], Ku['n'], node.config.port)
-    timeoutcount = 0
-    while True:
-        try:
-            if metrics:
-                metrics.record_rpc_attempt()
-            timeout = aiohttp.ClientTimeout(total=kprimitive_to)
-            resp = await node.async_http.request(
-                    "GET", url,
-                    headers=_normalize_headers(headers),
-                    timeout=timeout)
-            try:
-                status = resp.status
-                body = await resp.text()
-                content_type = resp.headers.get("Content-Type", "")
-                node_id = resp.headers.get("nodeID")
-            finally:
-                resp.release()
-            if status != HTTPStatus.OK:
-                raise RuntimeError(
-                        "meta FAILED from %s:%d: received status %s, '%s'"
-                        % (host, port, status, body))
-            if content_type == "application/x-flud-data":
-                updateNode(node.client, node.config, host, port, None, node_id)
-                return body
-            response = eval(body)
-            nID = int(response['id'], 16)
-            updateNode(node.client, node.config, host, port, None, nID)
-            updateNodes(node.client, node.config, response['k'])
-            return response
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            if metrics:
-                metrics.record_rpc_failure(timed_out=_is_timeout_error(exc))
-            timeoutcount += 1
-            if timeoutcount >= MAXTIMEOUTS:
-                raise socket.error(str(exc))
+    result, peer_key = await _dht_call(node, host, port, "find_value",
+            {"key": "%x" % key}, metrics)
+    if "value" in result:
+        updateNode(node.client, node.config, host, port, peer_key)
+        return result["value"]
+    return _nodes_response(node, host, port, result, peer_key)
 
 
 async def send_k_store(node, host, port, key, val, metrics=None):
@@ -230,41 +222,64 @@ async def send_k_store(node, host, port, key, val, metrics=None):
 
 
 async def _send_k_store(node, host, port, key, val, metrics=None):
-    if aiohttp is None:
-        raise RuntimeError("aiohttp not available for async kSTORE")
     host = getCanonicalIP(host)
-    headers = {'Fludprotocol': PROTOCOL_VERSION, 'User-Agent': 'FludClient'}
-    Ku = node.config.Ku.exportPublicKey()
-    url = ('http://%s:%d/meta/%s/%s?nodeID=%s&Ku_e=%s&Ku_n=%s&port=%s') % (
-            host, port, fencode(key), fencode(val), node.config.nodeID,
-            Ku['e'], Ku['n'], node.config.port)
-    timeoutcount = 0
-    while True:
-        try:
-            if metrics:
-                metrics.record_rpc_attempt()
-            timeout = aiohttp.ClientTimeout(total=kprimitive_to)
-            resp = await node.async_http.request(
-                    "PUT", url,
-                    headers=_normalize_headers(headers),
-                    timeout=timeout)
-            try:
-                status = resp.status
-                body = await resp.text()
-            finally:
-                resp.release()
-            if status != HTTPStatus.OK:
-                raise RuntimeError(
-                        "kSTORE FAILED from %s:%d status=%s body=%s"
-                        % (host, port, status, body))
-            logger.info("kSTORE to %s:%d finished", host, port)
-            return body
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            if metrics:
-                metrics.record_rpc_failure(timed_out=_is_timeout_error(exc))
-            timeoutcount += 1
-            if timeoutcount >= MAXTIMEOUTS:
-                raise socket.error(str(exc))
+    result, peer_key = await _dht_call(node, host, port, "store_value",
+            {"key": "%x" % key, "val": fencode(val)}, metrics)
+    updateNode(node.client, node.config, host, port, peer_key)
+    logger.info("kSTORE to %s:%d finished", host, port)
+    return ""
+
+
+def _local_find_value(node, key):
+    """This node's own replica of `key`, if it holds one (same per-requester
+    view the find_value handler gives remote callers), without an RPC to
+    itself."""
+    handlers = getattr(node, "rpc_handlers", None)
+    if handlers is None:
+        return None
+    data = handlers.values.get(key)
+    if data is None:
+        return None
+    if not data:
+        return ""
+    d = fdecode(data)
+    me = node.config.nodeID
+    if isinstance(d, dict) and me in d:
+        d = {"b": d["b"], me: d[me]}
+    return fencode(d)
+
+
+def _onehop_min_view():
+    try:
+        return int(os.environ.get("FLUD_ONEHOP_MIN_VIEW", 2 * FludkRouting.k))
+    except ValueError:
+        return 2 * FludkRouting.k
+
+
+def _onehop_view(node):
+    """True when this node's membership view is large enough to route
+    one-hop (see Membership.py): lookups are then seeded with the k closest
+    *known* nodes and query them all at once."""
+    from flud.protocol.Membership import onehop_enabled
+    book = getattr(node, "address_book", None)
+    return onehop_enabled(node) and book is not None \
+            and len(book.entries) >= _onehop_min_view()
+
+
+def _lookup_seed(node, key):
+    if _onehop_view(node):
+        from flud.protocol.Membership import closest_known
+        return closest_known(node, key, 2 * FludkRouting.k)
+    return node.config.routing.findNode(key)
+
+
+def _lookup_alpha(node, alpha):
+    # one-hop: the shortlist is already (nearly) the true k closest, so ask
+    # them all in parallel -- one round trip instead of ~log N sequential
+    # rounds of alpha=3
+    if alpha is None and _onehop_view(node):
+        return FludkRouting.k
+    return alpha
 
 
 def _normalize_alpha(alpha):
@@ -441,6 +456,20 @@ class _LookupFrontier:
             key=self._sort_key,
         )
 
+    def shortlist_pending(self, queried_ids, in_flight_ids, failed_ids=()):
+        """Standard Kademlia lookup progress: the candidates worth querying
+        are only those among the k closest known, non-failed candidates
+        (the "shortlist") that haven't been queried yet or aren't already
+        in flight.  The lookup has converged once this is empty and nothing
+        is in flight -- i.e. the k closest nodes seen have all responded.
+
+        (Previously every un-queried candidate was eligible, so a lookup
+        kept walking outward until it had visited nearly every reachable
+        node -- ~22 of 25 in the WAN benchmark baseline.)"""
+        blocked = set(queried_ids) | set(in_flight_ids)
+        return [candidate for candidate in self.best_k(exclude_ids=failed_ids)
+                if candidate[2] not in blocked]
+
     def best_k(self, exclude_ids=()):
         excluded = set(exclude_ids)
         return sorted(
@@ -471,7 +500,7 @@ async def _k_find_node_impl(node, key, op_metrics=None, alpha=None, alpha_mode="
     queried = {}
     failed = set()
     frontier = _LookupFrontier(key, reputation_lookup=_node_reputation_lookup(node))
-    controller = _AlphaController(alpha, alpha_mode)
+    controller = _AlphaController(_lookup_alpha(node, alpha), alpha_mode)
     abbrvkey = ("%x" % key)[:8] + "..."
     abbrv = "(%s%s)" % (abbrvkey, str(node.DHTtstamp)[-7:])
 
@@ -494,7 +523,7 @@ async def _k_find_node_impl(node, key, op_metrics=None, alpha=None, alpha_mode="
     localhost = getCanonicalIP('localhost')
     local_response = {
         'id': node.config.nodeID,
-        'k': node.config.routing.findNode(key),
+        'k': _lookup_seed(node, key),
     }
     exact = _update_state(local_response, localhost, node.config.port)
     if exact is not None:
@@ -503,7 +532,7 @@ async def _k_find_node_impl(node, key, op_metrics=None, alpha=None, alpha_mode="
     in_flight = {}
     wait_count = 0
     while True:
-        pending = frontier.pending(
+        pending = frontier.shortlist_pending(
             queried.keys(), (candidate[2] for candidate in in_flight.values()), failed_ids=failed)
         active_alpha = controller.alpha(len(pending), len(in_flight))
         if op_metrics:
@@ -513,6 +542,7 @@ async def _k_find_node_impl(node, key, op_metrics=None, alpha=None, alpha_mode="
             host, port, node_id = candidate[0], candidate[1], candidate[2]
             task = asyncio.create_task(
                 send_k_find_node(node, host, port, key, metrics=op_metrics))
+            task.add_done_callback(_reap)
             in_flight[task] = candidate
         if not in_flight:
             break
@@ -536,13 +566,8 @@ async def _k_find_node_impl(node, key, op_metrics=None, alpha=None, alpha_mode="
                 continue
             exact = _update_state(response, host, port)
             if exact is not None:
+                _abandon(in_flight)
                 return exact
-        best = frontier.best_k(exclude_ids=failed)
-        threshold = _candidate_distance(best[-1], key) if best else None
-        if not frontier.has_better_pending(
-                threshold, queried.keys(),
-                (candidate[2] for candidate in in_flight.values()), failed_ids=failed) and not in_flight:
-            break
 
     logger.info("kFindNode %s terminated successfully after %d queries.",
             abbrv, len(queried))
@@ -585,7 +610,7 @@ async def k_find_value(node, key, metrics=None, alpha=None, alpha_mode="fixed",
     queried = {}
     failed = set()
     frontier = _LookupFrontier(key, reputation_lookup=_node_reputation_lookup(node))
-    controller = _AlphaController(alpha, alpha_mode)
+    controller = _AlphaController(_lookup_alpha(node, alpha), alpha_mode)
     values = _ValueAccumulator()
     abbrvkey = ("%x" % key)[:8] + "..."
     abbrv = "(%s%s)" % (abbrvkey, str(node.DHTtstamp)[-7:])
@@ -615,8 +640,12 @@ async def k_find_value(node, key, metrics=None, alpha=None, alpha_mode="fixed",
 
     localhost = getCanonicalIP('localhost')
     try:
-        initial = await send_k_find_value(
-            node, localhost, node.config.port, key, metrics=op_metrics)
+        initial = _local_find_value(node, key)
+        if initial is None:
+            # no local replica: seed the frontier from our routing table and
+            # mark ourselves as queried
+            initial = {'id': node.config.nodeID,
+                       'k': _lookup_seed(node, key)}
         exact = _update_state(initial, localhost, node.config.port)
         if exact is not None and not isinstance(exact, dict):
             should_return, result = values.should_return(value_policy, quorum=quorum)
@@ -630,7 +659,7 @@ async def k_find_value(node, key, metrics=None, alpha=None, alpha_mode="fixed",
         in_flight = {}
         wait_count = 0
         while True:
-            pending = frontier.pending(
+            pending = frontier.shortlist_pending(
                 queried.keys(), (candidate[2] for candidate in in_flight.values()), failed_ids=failed)
             active_alpha = controller.alpha(len(pending), len(in_flight))
             if op_metrics:
@@ -640,6 +669,7 @@ async def k_find_value(node, key, metrics=None, alpha=None, alpha_mode="fixed",
                 host, port, node_id = candidate[0], candidate[1], candidate[2]
                 task = asyncio.create_task(
                     send_k_find_value(node, host, port, key, metrics=op_metrics))
+                task.add_done_callback(_reap)
                 in_flight[task] = candidate
             if not in_flight:
                 break
@@ -665,17 +695,12 @@ async def k_find_value(node, key, metrics=None, alpha=None, alpha_mode="fixed",
                 if exact is not None and not isinstance(exact, dict):
                     should_return, result = values.should_return(value_policy, quorum=quorum)
                     if should_return:
+                        _abandon(in_flight)
                         result = _finish_with_value(result)
                         if op_metrics:
                             op_metrics.set_early_terminated(True)
                             op_metrics.finish_success()
                         return result
-            best = frontier.best_k(exclude_ids=failed)
-            threshold = _candidate_distance(best[-1], key) if best else None
-            if not frontier.has_better_pending(
-                    threshold, queried.keys(),
-                    (candidate[2] for candidate in in_flight.values()), failed_ids=failed) and not in_flight:
-                break
 
         result = values.best_value()
         if result is None:
@@ -697,9 +722,14 @@ async def k_store(node, key, val, metrics=None, alpha=None, alpha_mode="fixed",
         write_quorum=None):
     op_metrics = _operation_trace(metrics, "k_store", key=fencode(key))
     try:
-        knodes = await _k_find_node_impl(
-            node, key, op_metrics=op_metrics, alpha=alpha, alpha_mode=alpha_mode)
-        knodes = knodes['k']
+        if _onehop_view(node) and alpha is None:
+            # one-hop: store straight to the k closest known nodes
+            from flud.protocol.Membership import closest_known
+            knodes = closest_known(node, key, FludkRouting.k)
+        else:
+            knodes = await _k_find_node_impl(
+                node, key, op_metrics=op_metrics, alpha=alpha, alpha_mode=alpha_mode)
+            knodes = knodes['k']
         if op_metrics:
             op_metrics.set_store_destination_count(len(knodes))
             op_metrics.set_returned_candidate_count(len(knodes))
@@ -715,6 +745,8 @@ async def k_store(node, key, val, metrics=None, alpha=None, alpha_mode="fixed",
                 send_k_store(node, knode[0], knode[1], key, val, metrics=op_metrics)): knode
             for knode in knodes
         }
+        for task in tasks:
+            task.add_done_callback(_reap)
         successes = 0
         failures = []
         while tasks and successes < required:

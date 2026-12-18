@@ -121,7 +121,9 @@ def test_native_verify_delete_flow(flud_target, primitive_case):
         _retrieve(flud_target, primitive_case, True)
 
 
-def test_native_aggregate_store_small_files(flud_target, tmp_path):
+def test_native_concurrent_store_small_blocks(flud_target, tmp_path):
+    # (small blocks used to be aggregated into tarballs; on the multiplexed
+    # RPC transport each is simply its own request on the shared connection)
     cases = [create_case_file(tmp_path, 4096, f"agg-{index}") for index in range(4)]
 
     async def _store_all():

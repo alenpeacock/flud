@@ -9,6 +9,7 @@ FludNode is the process that runs to talk with other nodes in the flud backup ne
 
 import asyncio
 import signal
+import threading
 import time
 import os
 import random
@@ -16,15 +17,23 @@ import logging
 
 from flud.FludConfig import FludConfig
 from flud.fencode import fencode, fdecode
-from flud.protocol.AiohttpServer import FludAiohttpServer
+from flud.protocol.AsyncLocal import AsyncLocalServer
 from flud.protocol.FludClient import FludClient
+from flud.protocol.NetSim import NetSim
+from flud.protocol.rpc import PeerPool, RpcServer
+from flud.protocol.RpcHandlers import DHT_METHODS, NodeRpcHandlers
 from flud.protocol.ClientDHTPrimitives import _TTLCache, _default_cache_ttl_seconds
-from flud.async_runtime import AsyncHTTPClient, AsyncRuntime
+from flud.async_runtime import AsyncRuntime
+from flud.protocol.FileOpMetrics import TransportCounters
 
 PINGTIME=60
 SYNCTIME=900
 REPUBLISH_TIME=int(os.environ.get("FLUD_DHT_REPUBLISH_INTERVAL_S", 6 * 3600))
-REPUBLISH_CONCURRENCY=5
+REPUBLISH_INITIAL_DELAY=int(os.environ.get("FLUD_DHT_REPUBLISH_INITIAL_S", 120))
+# share audit/repair: every REPAIR_TIME (jittered), challenge the holders
+# of REPAIR_SAMPLE random segments this node stored and regenerate lost shares
+REPAIR_TIME=int(os.environ.get("FLUD_REPAIR_INTERVAL_S", 3600))
+REPAIR_SAMPLE=int(os.environ.get("FLUD_REPAIR_SAMPLE", 32))
 
 class FludNode(object):
     """
@@ -41,7 +50,16 @@ class FludNode(object):
         self.client = FludClient(self)
         self.async_runtime = AsyncRuntime()
         self.async_runtime.start()
-        self.async_http = AsyncHTTPClient(self.async_runtime)
+        # node-wide transport counters (requests, connects, bytes); see
+        # FileOpMetrics.TransportCounters
+        self.counters = TransportCounters()
+        # network emulation settings are resolved now, under this node's env
+        self.netsim = NetSim()
+        self.peers = PeerPool(self.config.identity, self.config.groupIDr,
+                self.config.port, counters=self.counters, netsim=self.netsim)
+        self.rpc_server = None
+        self.local_server = None
+        self._stopped = threading.Event()
         self.DHTtstamp = time.time()+10
         self._use_async_server = True
         self._async_tasks = []
@@ -61,104 +79,167 @@ class FludNode(object):
             self.config.save()
 
     async def _async_republish_loop(self):
+        # once soon after start (catching anything a previous run didn't get
+        # to publish), then periodically
+        delay = min(REPUBLISH_TIME, REPUBLISH_INITIAL_DELAY)
         while True:
-            await asyncio.sleep(REPUBLISH_TIME)
+            await asyncio.sleep(delay)
+            delay = REPUBLISH_TIME
             try:
                 await self._republish_owned_values()
             except Exception:
                 self.logger.exception("DHT republish cycle failed")
 
     async def _republish_owned_values(self):
-        """Periodically re-issues k_store for values this node owns, so
-        replicas don't silently expire under churn between file
-        operations. See flud/docs/dht-metadata-performance.md,
-        recommendation A2 (republish loop) and tier B (manifest tree).
+        """Periodically re-publishes the DHT values this node owns, so
+        replicas don't silently expire or drift under churn: its signed
+        manifest root pointer, every manifest tree node reachable from the
+        current root (sealed, under opaque keys), and the file record for
+        every file leaf.  Everything but the root pointer goes through the
+        batched publisher (one store_value_many per target node rather
+        than a lookup + k PUTs per value)."""
+        from flud import FileStore
+        from flud.protocol.Publisher import publisher
 
-        Three distinct things get republished:
-        1. The manifest pointer under this node's own DHT key (a
-           {"fmt": 2, "root": <hash>} dict once a manifest has been
-           published at least once via PUTM).
-        2. Every manifest tree node reachable from the *current* local
-           root -- cheap and idempotent (unchanged nodes republish
-           identical content under the same hash). The root is snapshotted
-           under a brief lock hold, then the walk/publish happens outside
-           the lock so it doesn't block concurrent local writes; a
-           publish can therefore lag slightly behind the very latest local
-           change, which the next cycle (or an explicit PUTM) catches up.
-        3. Block metadata this node originated for each file leaf found
-           during that same walk, read back from the existing local cache
-           files under metadir (unrelated to the manifest tree itself).
-        """
-        semaphore = asyncio.Semaphore(REPUBLISH_CONCURRENCY)
-
-        async def _store(key, value):
-            async with semaphore:
-                try:
-                    await self.client.k_store(key, value)
-                except Exception as error:
-                    self.logger.info("republish failed for %x: %s", key, error)
-
-        jobs = []
-
-        manifest_cas = getattr(self.config, "manifest_cas", None)
-        if manifest_cas:
-            jobs.append(_store(int(self.config.nodeID, 16), manifest_cas))
-
+        pub = publisher(self)
+        st = FileStore.state(self)
         root_hash = await self.config.snapshotManifestRoot()
         reachable = await self.config.walkManifestReachable(root_hash)
-        file_sKs = []
         for node_hash, node in reachable:
-            jobs.append(_store(int(node_hash, 16), node))
+            pub.enqueue(FileStore.manifest_node_key(st, node_hash),
+                    {"v": FileStore.FORMAT_VERSION,
+                     "n": st.seal({"h": node_hash, "node": fencode(node)})})
             for ref in node.get("children", {}).values():
-                if isinstance(ref, tuple) and len(ref) == 2:
-                    file_sKs.append(ref[0])
-
-        for sK in file_sKs:
+                if not (isinstance(ref, tuple) and len(ref) == 2):
+                    continue
+                sK = ref[0]
+                try:
+                    cache_path = os.path.join(self.config.metadir, fencode(sK))
+                    with open(cache_path, "rb") as f:
+                        value = fdecode(f.read())
+                    # pick up share locations changed by repair
+                    value, changed = await FileStore.refresh_record_value(self, st, value)
+                    if changed:
+                        with open(cache_path, "wb") as f:
+                            f.write(fencode(value).encode("utf-8"))
+                    pub.enqueue(sK, value)
+                except Exception:
+                    continue
+        failed = await pub.flush()
+        if failed:
+            self.logger.info("republish: %d values failed", len(failed))
+        manifest_cas = getattr(self.config, "manifest_cas", None)
+        if manifest_cas:
             try:
-                cache_path = os.path.join(self.config.metadir, fencode(sK))
-            except Exception:
-                continue
-            if not os.path.isfile(cache_path):
-                continue
-            try:
-                with open(cache_path, "rb") as f:
-                    cached_metadata = fdecode(f.read())
-            except Exception:
-                continue
-            jobs.append(_store(sK, cached_metadata))
+                await self.client.k_store(int(self.config.nodeID, 16), manifest_cas)
+            except Exception as error:
+                self.logger.info("republish of root pointer failed: %s", error)
 
-        if jobs:
-            await asyncio.gather(*jobs, return_exceptions=True)
+    async def _async_repair_loop(self):
+        from flud import FileStore
+        while True:
+            await asyncio.sleep(REPAIR_TIME * (0.5 + random.random()))
+            try:
+                stats = await FileStore.repair_once(self, REPAIR_SAMPLE)
+                if stats["lost"]:
+                    self.logger.info("repair: %s", stats)
+            except Exception:
+                self.logger.exception("repair cycle failed")
 
     def _schedule_async_tasks(self):
+        from flud.protocol.Membership import gossip_loop
+        self._async_tasks.append(self.async_runtime.submit(gossip_loop(self)))
+        self._async_tasks.append(self.async_runtime.submit(self._async_repair_loop()))
         self._async_tasks.append(self.async_runtime.submit(self._async_sync_loop()))
         self._async_tasks.append(self.async_runtime.submit(self._async_republish_loop()))
 
     def start(self, twistd=False):
         """Starts the asyncio server in this thread."""
         self.logger.log(logging.INFO,
-                "FludAiohttpServer starting on %d" % self.config.port)
+                "flud node starting on %d" % self.config.port)
         self.run()
         if not twistd:
             self.join()
 
     def run(self):
-        """Starts the asyncio server in its own thread."""
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        self.webserver = FludAiohttpServer(self, self.config.port)
+        """Starts the node's servers (node-to-node RPC and local client) on
+        the node's async runtime; returns once they are listening."""
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        except ValueError:
+            pass  # not the main thread
+        self._stopped.clear()
+        self.async_runtime.submit(self._start_servers()).result(timeout=30)
         self._schedule_async_tasks()
-        self.webserver.start()
-    
+
+    async def _start_servers(self):
+        self.rpc_handlers = NodeRpcHandlers(self)
+        self.rpc_server = RpcServer(
+                self.config.identity, self.config.groupIDr,
+                os.path.join(self.config.fludhome, "tls"),
+                self.rpc_handlers.handlers(), dht_methods=DHT_METHODS,
+                on_connect=self.rpc_handlers.note_peer, netsim=self.netsim)
+        await self.rpc_server.start("0.0.0.0", self.config.port)
+        self.logger.info("rpc server listening on %d", self.config.port)
+        # persisted membership: previously-known peers are routable
+        # immediately after a restart
+        from flud.protocol.FludCommUtil import updateNode
+        from flud.protocol.Membership import AddressBook
+        from flud.identity import PeerKey
+        self.address_book = AddressBook(os.path.join(self.config.fludhome, "peers.db"))
+        for nid, (host, port, pub, _seen, failures) in list(self.address_book.entries.items()):
+            if nid == self.config.nodeID:
+                continue
+            try:
+                updateNode(self.client, self.config, host, port,
+                        PeerKey.from_wire(pub), nid)
+            except Exception:
+                self.logger.info("dropping bad address book entry %s", nid[:12])
+        # a node is one of its own storage candidates (a standalone node
+        # stores locally); previously this happened implicitly the first
+        # time the node sent itself a DHT request over HTTP
+        updateNode(self.client, self.config, "127.0.0.1", self.config.port,
+                self.config.identity.peer_key)
+        self.local_server = AsyncLocalServer(self)
+        await self.local_server.start()
+
+    async def _stop_servers(self):
+        pub = getattr(self, "publisher", None)
+        if pub is not None and pub.pending_count():
+            # don't leave freshly stored files' records unpublished
+            try:
+                await asyncio.wait_for(pub.flush(), 10)
+            except Exception as exc:
+                self.logger.warning("unpublished records at shutdown: %s", exc)
+        if self.local_server is not None:
+            try:
+                await self.local_server.stop()
+            except Exception:
+                pass
+        if self.rpc_server is not None:
+            await self.rpc_server.stop()
+        await self.peers.close()
+        if getattr(self, "rpc_handlers", None) is not None:
+            self.rpc_handlers.blocks.close()
+        if getattr(self, "address_book", None) is not None:
+            try:
+                self.address_book.close()
+            except Exception:
+                pass
+
     def stop(self):
         self.logger.log(logging.INFO, "shutting down FludNode")
-        self.webserver.stop()
+        try:
+            self.async_runtime.submit(self._stop_servers()).result(timeout=10)
+        except Exception as exc:
+            self.logger.warning("error stopping servers: %s", exc)
         for task in self._async_tasks:
             task.cancel()
         self._async_tasks = []
         for task in list(self._background_dht_tasks):
             # Background DHT tasks may belong to a loop running on a
-            # different thread (async_runtime, the aiohttp server thread,
+            # different thread (async_runtime, the server's loop,
             # or a caller's own asyncio.run()); cancel via that loop rather
             # than calling task.cancel() directly from this thread.
             try:
@@ -166,11 +247,11 @@ class FludNode(object):
             except RuntimeError:
                 pass  # loop already closed
         self._background_dht_tasks.clear()
-        self.async_http.close()
         self.async_runtime.stop()
+        self._stopped.set()
 
     def join(self):
-        self.webserver.join()
+        self._stopped.wait()
 
     def sighandler(self, sig, frame):
         self.logger.log(logging.INFO, "handling signal %s" % sig)

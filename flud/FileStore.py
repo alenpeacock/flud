@@ -1,0 +1,1147 @@
+"""
+FileStore.py -- flud's file storage pipeline (format v3).
+
+Replaces the original StoreFile/RetrieveFile pipeline, which for every file
+regardless of size: hashed the whole file, AES-encrypted it 16 bytes per
+Python call on the event loop into a temp file, erasure-coded it (20+20)
+into 40 share files plus 40 metadata share files, re-hashed every share,
+uploaded 40 shares to 40 nodes, and (on retrieve) ran a full DHT lookup
+per share and wrote four temp copies of the file.
+
+Size classes (all thresholds configurable via env, see below):
+
+  inline   <= INLINE_MAX (4 KiB): the data lives inside the file's sealed
+           record; no shares at all.
+  pack     <= PACK_MAX (1 MiB): the file is appended to a per-node pack;
+           a pack is sealed (at PACK_TARGET bytes, or PACK_LINGER after its
+           first entry) and stored as one erasure-coded segment.  Many
+           small files cost one set of shares.
+  segments larger files: fixed SEGMENT_SIZE segments, each encrypted and
+           erasure-coded (k=10, n=16 by default, 1.6x) and stored
+           independently, through a bounded pipeline so CPU work (in
+           worker threads) overlaps network transfer.
+
+Segments use convergent encryption (see codec.py), so unchanged segments
+of a re-stored or modified file are found in the local segment index and
+not re-encoded or re-uploaded.
+
+Every file gets one *record*: its kind, size, SHA-256, filesystem
+metadata, segment keys and share locations, sealed (AES-256-GCM) with a
+per-node vault key derived from the node's identity key.  The record is
+published to the DHT under sK = H(vault || path || content hash) -- an
+opaque key that reveals nothing about the path or content -- cached
+locally, and referenced from the manifest (path -> (sK, mtime)).
+
+Retrieval reads the record from the local cache (falling back to the
+DHT), then fetches each segment's shares in parallel from k+HEDGE nodes,
+verifies every share's content hash, decodes as soon as k valid shares
+arrive (cancelling stragglers), authenticates the decrypted segment, and
+writes it straight into place.
+"""
+
+import asyncio
+import hashlib
+import logging
+import os
+import random
+import shutil
+import sqlite3
+import stat
+import tempfile
+import threading
+import time
+from collections import OrderedDict
+
+import msgpack
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from flud import codec
+import flud.FludkRouting as FludkRouting
+from flud.fencode import fencode, fdecode
+from flud.FludConfig import TrustDeltas
+from flud.identity import PeerKey
+from flud.protocol import FileOpMetrics
+from flud.protocol.FileOpMetrics import stage as _stage
+from flud.protocol.Publisher import (make_root_pointer, next_seq, publisher,
+        is_root_pointer, verify_root_pointer)
+
+logger = logging.getLogger("flud.filestore")
+
+FORMAT_VERSION = 3
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+INLINE_MAX = _env_int("FLUD_INLINE_MAX", 4096)
+PACK_MAX = _env_int("FLUD_PACK_MAX", 1024 * 1024)
+PACK_TARGET = _env_int("FLUD_PACK_TARGET", 4 * 1024 * 1024)
+PACK_LINGER_S = _env_int("FLUD_PACK_LINGER_MS", 50) / 1000.0
+SEGMENT_SIZE = _env_int("FLUD_SEGMENT_SIZE", codec.SEGMENT_SIZE)
+CODE_K = _env_int("FLUD_CODE_K", codec.DEFAULT_K)
+CODE_N = _env_int("FLUD_CODE_N", codec.DEFAULT_N)
+STORE_DEPTH = _env_int("FLUD_STORE_DEPTH", 4)        # segments in flight
+RETRIEVE_DEPTH = _env_int("FLUD_RETRIEVE_DEPTH", 4)
+HEDGE = _env_int("FLUD_RETRIEVE_HEDGE", 2)            # extra shares requested
+# a file record is one DHT value (fencode caps those at 64 KiB encoded), and
+# each segment descriptor carries its n share locations (~3.6 KB at n=30),
+# so segment lists bigger than this are stored by reference (see
+# store_seg_list)
+SEG_LIST_INLINE_MAX = _env_int("FLUD_SEG_LIST_INLINE_MAX", 16 * 1024)
+SHARE_ATTEMPTS = 3
+PACK_CACHE_BYTES = 64 * 1024 * 1024
+DIR_RETRIEVE_CONCURRENCY = _env_int("FLUD_DIR_RETRIEVE_CONCURRENCY", 16)
+
+
+# --------------------------------------------------------------------------
+# per-node state
+# --------------------------------------------------------------------------
+
+def _vault_key(config):
+    """Per-node key sealing file records, derived from the node's identity
+    key (which must be backed up to recover a node anyway)."""
+    return hashlib.sha256(b"flud-vault-v1|" + config.identity.secret_seed()).digest()
+
+
+class PublishedNodes:
+    """Manifest tree nodes already published (by hash) -- PUTM only
+    publishes what's new since the last one."""
+
+    def __init__(self, metadir):
+        self._db = sqlite3.connect(os.path.join(metadir, "segments.db"),
+                check_same_thread=False, isolation_level=None)
+        self._db.execute("CREATE TABLE IF NOT EXISTS published_nodes ("
+                "hash TEXT PRIMARY KEY)")
+        self._lock = threading.Lock()
+
+    def unpublished(self, hashes):
+        with self._lock:
+            have = {row[0] for row in self._db.execute(
+                    "SELECT hash FROM published_nodes")}
+        return [h for h in hashes if h not in have]
+
+    def mark(self, hashes):
+        with self._lock:
+            self._db.executemany("INSERT OR IGNORE INTO published_nodes VALUES (?)",
+                    [(h,) for h in hashes])
+
+    def clear(self):
+        with self._lock:
+            self._db.execute("DELETE FROM published_nodes")
+
+
+class SegmentIndex:
+    """Local index of segments this node has stored: SI -> descriptor.
+    Lets re-stored/modified files skip segments already on the network."""
+
+    def __init__(self, metadir):
+        self._db = sqlite3.connect(os.path.join(metadir, "segments.db"),
+                check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=NORMAL")
+        self._db.execute("CREATE TABLE IF NOT EXISTS segments ("
+                "si TEXT PRIMARY KEY, descriptor BLOB NOT NULL, stored_at INTEGER)")
+        self._lock = threading.Lock()
+
+    def get(self, si):
+        with self._lock:
+            row = self._db.execute("SELECT descriptor FROM segments WHERE si=?",
+                    (si,)).fetchone()
+        return msgpack.unpackb(row[0], raw=False) if row else None
+
+    def sample(self, count):
+        with self._lock:
+            rows = self._db.execute(
+                    "SELECT descriptor FROM segments ORDER BY RANDOM() LIMIT ?",
+                    (int(count),)).fetchall()
+        return [msgpack.unpackb(r[0], raw=False) for r in rows]
+
+    def put(self, desc):
+        blob = msgpack.packb({k: v for k, v in desc.items() if k != "key"},
+                use_bin_type=True)
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO segments VALUES (?,?,?)",
+                    (desc["si"], blob, int(time.time())))
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+
+class _LRUBytes:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.size = 0
+        self._d = OrderedDict()
+
+    def get(self, key):
+        val = self._d.get(key)
+        if val is not None:
+            self._d.move_to_end(key)
+        return val
+
+    def put(self, key, val):
+        if key in self._d:
+            self.size -= len(self._d.pop(key))
+        self._d[key] = val
+        self.size += len(val)
+        while self.size > self.capacity and self._d:
+            _, old = self._d.popitem(last=False)
+            self.size -= len(old)
+
+
+class FileStoreState:
+    def __init__(self, node):
+        config = node.config
+        self.node = node
+        self.vault = AESGCM(_vault_key(config))
+        self.vault_key = _vault_key(config)
+        self.secret = codec.convergence_secret(config.groupIDr)
+        self.index = SegmentIndex(config.metadir)
+        self.published_nodes = PublishedNodes(config.metadir)
+        self.inflight_segments = {}   # si -> Future(descriptor)
+        self.pack_cache = _LRUBytes(PACK_CACHE_BYTES)
+        self.pack_fetches = {}        # si -> Future(plaintext)
+        self.packer = Packer(node, self)
+
+    def seal(self, record):
+        nonce = os.urandom(12)
+        return nonce + self.vault.encrypt(nonce, msgpack.packb(record, use_bin_type=True),
+                b"flud-record-v3")
+
+    def unseal(self, blob):
+        return msgpack.unpackb(self.vault.decrypt(blob[:12], blob[12:], b"flud-record-v3"),
+                raw=False)
+
+
+def state(node):
+    st = getattr(node, "filestore", None)
+    if st is None:
+        st = FileStoreState(node)
+        node.filestore = st
+    return st
+
+
+# --------------------------------------------------------------------------
+# node selection / addressing
+# --------------------------------------------------------------------------
+
+def local_node_entry(config, nID):
+    """(host, port, id, pubhex) for nID from local state, or None."""
+    if isinstance(nID, str):
+        nID = int(nID, 16)
+    try:
+        entry = config.routing.getNode(nID)
+    except Exception:
+        entry = None
+    if entry is not None and int(entry[2]) == nID:
+        return tuple(entry)
+    rec = config.nodes.get("%064x" % nID)
+    if rec:
+        return (rec['host'], int(rec['port']), nID, rec['Ku'])
+    return None
+
+
+async def resolve_node(node, nID):
+    entry = local_node_entry(node.config, nID)
+    if entry is not None:
+        return entry
+    FileOpMetrics.incr("node_lookups")
+    kdata = await node.client.k_find_node(int(nID, 16) if isinstance(nID, str) else nID)
+    want = int(nID, 16) if isinstance(nID, str) else nID
+    for cand in kdata.get('k', []):
+        if int(cand[2]) == want:
+            return tuple(cand)
+    raise LookupError("couldn't locate node %s" % ("%064x" % want)[:16])
+
+
+def candidate_nodes(config, n):
+    # never place shares on this node itself when there are others: a
+    # backup must survive losing this machine, so a local share would
+    # silently cost one unit of loss tolerance
+    me = int(config.nodeID, 16)
+    nodes = [nd for nd in config.getPreferredNodes(n + 9) if nd is not None]
+    others = [nd for nd in nodes if int(nd[2]) != me]
+    nodes = (others or nodes)[:n + 8]
+    random.shuffle(nodes)
+    # keep reputation preference but spread load: preferred list is already
+    # reputation-ordered; a shuffle within it avoids always hammering the
+    # same top-n nodes for every segment
+    return nodes
+
+
+def _rep(config, node_id, delta):
+    try:
+        config.modifyReputation(int(node_id) if not isinstance(node_id, str)
+                else int(node_id, 16), delta)
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
+# segment upload / download
+# --------------------------------------------------------------------------
+
+async def _put_share(node, entry, key, data):
+    from flud.protocol.ClientPrimitives import send_put_bytes
+    await send_put_bytes(node, entry[0], entry[1], key, data,
+            PeerKey.from_wire(entry[3]))
+
+
+async def _get_share(node, entry, key):
+    from flud.protocol.ClientPrimitives import send_get_bytes
+    return await send_get_bytes(node, entry[0], entry[1], key,
+            PeerKey.from_wire(entry[3]))
+
+
+async def store_segment(node, st, plaintext):
+    """Encodes and stores one segment; returns its descriptor (including
+    the segment key).  Reuses an already-stored or in-flight identical
+    segment instead of storing it again."""
+    with _stage("hash"):
+        seg_key = await asyncio.to_thread(codec.segment_key, st.secret, plaintext)
+    si = codec.storage_index(seg_key)
+    known = st.index.get(si)
+    if known is not None:
+        FileOpMetrics.incr("segments_deduped")
+        known["key"] = seg_key
+        return known
+    inflight = st.inflight_segments.get(si)
+    if inflight is not None:
+        FileOpMetrics.incr("segments_deduped")
+        desc = dict(await asyncio.shield(inflight))
+        desc["key"] = seg_key
+        return desc
+    fut = asyncio.get_running_loop().create_future()
+    st.inflight_segments[si] = fut
+    try:
+        desc = await _store_segment_new(node, st, plaintext, seg_key, si)
+    except BaseException as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+            fut.exception()
+        raise
+    finally:
+        st.inflight_segments.pop(si, None)
+    if not fut.done():
+        fut.set_result(desc)
+    st.index.put(desc)
+    desc = dict(desc)
+    desc["key"] = seg_key
+    return desc
+
+
+async def _store_segment_new(node, st, plaintext, seg_key, si):
+    config = node.config
+    nodes = candidate_nodes(config, CODE_N)
+    if not nodes:
+        raise RuntimeError("cannot store blocks to 0 nodes")
+    k, n = codec.code_params(len(nodes), CODE_K, CODE_N)
+    with _stage("encode"):
+        _key, _si, shares, keys = await asyncio.to_thread(
+                codec.encode_segment, st.secret, plaintext, k, n)
+    FileOpMetrics.incr("shares", n)
+    # one share per node (round-robin if the network is smaller than n);
+    # failed puts fail over to spare nodes
+    assigned = [nodes[i % len(nodes)] for i in range(n)]
+    spares = nodes[n:]
+    placed = [None] * n
+
+    async def _place(i):
+        entry = assigned[i]
+        for attempt in range(SHARE_ATTEMPTS):
+            try:
+                await _put_share(node, entry, keys[i], shares[i])
+                _rep(config, entry[2], TrustDeltas.PUT_SUCCEED)
+                placed[i] = [keys[i], "%064x" % int(entry[2])]
+                return
+            except Exception as exc:
+                _rep(config, entry[2], TrustDeltas.PUT_FAIL)
+                logger.info("share %d of %s to %s:%s failed: %s", i, si[:12],
+                        entry[0], entry[1], exc)
+                if spares:
+                    entry = spares.pop(0)
+                elif attempt + 1 < SHARE_ATTEMPTS:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+
+    with _stage("upload"):
+        await asyncio.gather(*(_place(i) for i in range(n)))
+    stored = [p for p in placed if p is not None]
+    needed = min(n, k + 1)
+    if len(stored) < needed:
+        raise RuntimeError("segment %s: only %d/%d shares stored (need %d)"
+                % (si[:12], len(stored), n, needed))
+    return {"si": si, "len": len(plaintext), "k": k, "n": n,
+            "shares": [[i, p[0], p[1]] for i, p in enumerate(placed) if p is not None]}
+
+
+async def fetch_segment(node, desc):
+    """Retrieves and decrypts one segment.  Requests k+HEDGE shares at
+    once (more on failures), verifies each share's content hash, and
+    decodes as soon as k valid shares are in hand."""
+    config = node.config
+    k = desc["k"]
+    seg_key = desc["key"]
+    candidates = list(desc["shares"])
+    # shares re-placed by repair since this record was written are only in
+    # the local index (until the record is refreshed and republished)
+    st = state(node)
+    indexed = st.index.get(desc["si"])
+    if indexed is not None:
+        have = {(c[0], c[1], c[2]) for c in candidates}
+        candidates += [c for c in indexed["shares"] if (c[0], c[1], c[2]) not in have]
+    # prefer reputable nodes, randomize among equals
+    random.shuffle(candidates)
+    candidates.sort(key=lambda s: -config.reputations.get(int(s[2], 16), 0))
+    got = {}
+    pending = {}
+
+    async def _one(item):
+        shnum, key, nid = item
+        entry = await resolve_node(node, nid)
+        data = await _get_share(node, entry, key)
+        if not codec.verify_share(data, key):
+            FileOpMetrics.incr("share_hash_mismatch")
+            raise codec.CorruptShare("share %s failed content-hash check" % key)
+        return shnum, data, nid
+
+    def _launch():
+        while candidates and len(pending) + len(got) < k + HEDGE:
+            item = candidates.pop(0)
+            task = asyncio.ensure_future(_one(item))
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            pending[task] = item
+
+    with _stage("fetch_shares"):
+        _launch()
+        try:
+            while len(got) < k:
+                if not pending:
+                    raise RuntimeError("segment %s: only %d/%d shares retrievable"
+                            % (desc["si"][:12], len(got), k))
+                done, _ = await asyncio.wait(list(pending),
+                        return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    item = pending.pop(task)
+                    try:
+                        shnum, data, nid = task.result()
+                    except Exception as exc:
+                        _rep(config, item[2], TrustDeltas.GET_FAIL)
+                        logger.info("share %s from %s failed: %s", item[1],
+                                item[2][:12], exc)
+                        continue
+                    _rep(config, nid, TrustDeltas.GET_SUCCEED)
+                    got[shnum] = data
+                _launch()
+        finally:
+            for task in pending:
+                task.cancel()
+    FileOpMetrics.incr("shares_fetched", len(got))
+    with _stage("decode"):
+        return await asyncio.to_thread(codec.decode_segment, seg_key, desc["si"],
+                list(got.values())[:k])
+
+
+# --------------------------------------------------------------------------
+# packs
+# --------------------------------------------------------------------------
+
+class Packer:
+    """Accumulates small files into packs.  add() returns once the pack
+    holding the data has been stored, with (pack descriptor, offset)."""
+
+    def __init__(self, node, st):
+        self.node = node
+        self.st = st
+        self._buf = None
+        self._waiters = None
+        self._timer = None
+        self._size = 0
+
+    async def add(self, data):
+        loop = asyncio.get_running_loop()
+        if self._buf is None:
+            self._buf, self._waiters, self._size = [], [], 0
+            self._timer = loop.call_later(PACK_LINGER_S,
+                    lambda: loop.create_task(self._seal()))
+        offset = self._size
+        self._buf.append(data)
+        self._size += len(data)
+        fut = loop.create_future()
+        self._waiters.append(fut)
+        if self._size >= PACK_TARGET:
+            loop.create_task(self._seal())
+        desc = await fut
+        return desc, offset
+
+    async def flush(self):
+        if self._buf:
+            await self._seal()
+
+    async def _seal(self):
+        if self._buf is None:
+            return
+        buf, waiters = self._buf, self._waiters
+        self._buf = self._waiters = None
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        FileOpMetrics.incr("packs_sealed")
+        try:
+            plaintext = b"".join(buf)
+            desc = await store_segment(self.node, self.st, plaintext)
+            self.st.pack_cache.put(desc["si"], plaintext)
+        except BaseException as exc:
+            for w in waiters:
+                if not w.done():
+                    w.set_exception(exc)
+            return
+        for w in waiters:
+            if not w.done():
+                w.set_result(desc)
+
+
+async def fetch_pack(node, st, desc):
+    si = desc["si"]
+    cached = st.pack_cache.get(si)
+    if cached is not None:
+        FileOpMetrics.incr("pack_cache_hits")
+        return cached
+    inflight = st.pack_fetches.get(si)
+    if inflight is not None:
+        return await asyncio.shield(inflight)
+    fut = asyncio.get_running_loop().create_future()
+    st.pack_fetches[si] = fut
+    try:
+        plaintext = await fetch_segment(node, desc)
+        st.pack_cache.put(si, plaintext)
+        fut.set_result(plaintext)
+        return plaintext
+    except BaseException as exc:
+        fut.set_exception(exc)
+        fut.exception()
+        raise
+    finally:
+        st.pack_fetches.pop(si, None)
+
+
+# --------------------------------------------------------------------------
+# store
+# --------------------------------------------------------------------------
+
+def _filemetadata(fname):
+    fstat = os.stat(fname)
+    return {'path': fname, 'mode': fstat[stat.ST_MODE],
+            'uid': fstat[stat.ST_UID], 'gid': fstat[stat.ST_GID],
+            'atim': fstat[stat.ST_ATIME], 'mtim': fstat[stat.ST_MTIME],
+            'ctim': fstat[stat.ST_CTIME]}
+
+
+def _pathsplit(fname):
+    par, chld = os.path.split(fname)
+    if chld == "":
+        res = [par]
+        return res
+    res = _pathsplit(par)
+    res.append(fname)
+    return res
+
+
+def _read_chunks(path, size):
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(size)
+            if not chunk:
+                return
+            yield chunk
+
+
+def record_key(st, path, content_hash):
+    """sK: opaque, per (owner, path, content)."""
+    h = hashlib.sha256(b"flud-sk-v3|" + st.vault_key + b"|"
+            + os.fsencode(path) + b"|" + bytes.fromhex(content_hash))
+    return int(h.hexdigest(), 16)
+
+
+async def store_file(node, filename):
+    if not os.path.isfile(filename):
+        raise ValueError("%s is not a file" % filename)
+    st = state(node)
+    config = node.config
+    fmeta = _filemetadata(filename)
+    size = os.path.getsize(filename)
+    FileOpMetrics.incr("plaintext_bytes", size)
+    record = {"v": FORMAT_VERSION, "meta": fmeta, "size": size}
+
+    if size <= PACK_MAX:
+        with _stage("read"):
+            data = await asyncio.to_thread(_read_all, filename)
+        content_hash = hashlib.sha256(data).hexdigest()
+        if len(data) <= INLINE_MAX:
+            FileOpMetrics.incr("inline_files")
+            record.update(kind="inline", data=data)
+        else:
+            FileOpMetrics.incr("packed_files")
+            with _stage("pack_wait"):
+                desc, offset = await st.packer.add(data)
+            record.update(kind="pack", pack=desc, off=offset, len=len(data))
+    else:
+        record["kind"] = "segments"
+        content_hash, segs = await _store_segments(node, st, filename, size)
+        record.update(await store_seg_list(node, st, segs))
+    record["sha256"] = content_hash
+
+    sK = record_key(st, filename, content_hash)
+    value = {"v": FORMAT_VERSION, "r": st.seal(record)}
+    # published in the background, batched with other records (see
+    # protocol/Publisher.py); PUTM flushes before committing the manifest
+    publisher(node).enqueue(sK, value)
+    key = fencode(sK)
+    with _stage("manifest_local"):
+        with open(os.path.join(config.metadir, key), "wb") as f:
+            f.write(fencode(value).encode("utf-8"))
+        await config.updateManifest(filename, (sK, int(time.time())))
+        for parent in _pathsplit(filename):
+            if parent != filename and not await config.getFromManifest(parent):
+                await config.updateManifest(parent, _filemetadata(parent))
+    return (key, {"kind": record["kind"], "size": size})
+
+
+def _read_all(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+async def _store_segments(node, st, filename, size):
+    """Streams a large file through the segment pipeline: sequential reads
+    (hashing the whole file on the way), up to STORE_DEPTH segments
+    encoding/uploading concurrently."""
+    file_hash = hashlib.sha256()
+    nseg = -(-size // SEGMENT_SIZE)
+    results = [None] * nseg
+    sem = asyncio.Semaphore(STORE_DEPTH)
+    tasks = []
+    f = open(filename, "rb")
+    try:
+        for i in range(nseg):
+            await sem.acquire()
+            with _stage("read"):
+                chunk = await asyncio.to_thread(f.read, SEGMENT_SIZE)
+            if not chunk:
+                sem.release()
+                break
+            file_hash.update(chunk)
+
+            async def _one(i=i, chunk=chunk):
+                try:
+                    desc = await store_segment(node, st, chunk)
+                    results[i] = desc
+                finally:
+                    sem.release()
+
+            tasks.append(asyncio.ensure_future(_one()))
+            # surface failures early instead of reading the rest of the file
+            for t in tasks:
+                if t.done() and t.exception() is not None:
+                    raise t.exception()
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for t in tasks:
+            t.cancel()
+        raise
+    finally:
+        f.close()
+    return file_hash.hexdigest(), [r for r in results if r is not None]
+
+
+# --------------------------------------------------------------------------
+# large segment lists
+# --------------------------------------------------------------------------
+
+def _seg_list_cache(node, si):
+    return os.path.join(node.config.metadir, "seglists", si)
+
+
+async def store_seg_list(node, st, segs):
+    """Record fields for a file's segment list.  Small lists go in the
+    record ({"segs": [...]}).  A list too big for one DHT value is itself
+    serialized and stored as segments -- erasure coded and convergently
+    encrypted like file data, so it is exactly as durable -- and the record
+    holds only those descriptors ({"segs_ref": [...], "segs_depth": d});
+    this repeats if even the reference list is too big, so record size is
+    bounded for any file size.  A sealed local copy of each list chunk is
+    kept in metadir so retrieves and republishes don't have to fetch it."""
+    cur, depth = segs, 0
+    while True:
+        blob = msgpack.packb(cur, use_bin_type=True)
+        if len(blob) <= SEG_LIST_INLINE_MAX:
+            break
+        chunks = [blob[i:i + SEGMENT_SIZE] for i in range(0, len(blob), SEGMENT_SIZE)]
+        cur = list(await asyncio.gather(*(store_segment(node, st, c) for c in chunks)))
+        os.makedirs(os.path.join(node.config.metadir, "seglists"), exist_ok=True)
+        for desc, chunk in zip(cur, chunks):
+            await asyncio.to_thread(_write_file, _seg_list_cache(node, desc["si"]),
+                    st.seal(chunk))
+        depth += 1
+        FileOpMetrics.incr("seg_list_levels")
+    if depth == 0:
+        return {"segs": segs}
+    return {"segs_ref": cur, "segs_depth": depth}
+
+
+async def _fetch_seg_list_chunk(node, st, desc):
+    try:
+        with open(_seg_list_cache(node, desc["si"]), "rb") as f:
+            return st.unseal(f.read())
+    except Exception:
+        pass
+    chunk = await fetch_segment(node, desc)
+    try:
+        os.makedirs(os.path.join(node.config.metadir, "seglists"), exist_ok=True)
+        await asyncio.to_thread(_write_file, _seg_list_cache(node, desc["si"]),
+                st.seal(chunk))
+    except OSError:
+        pass
+    return chunk
+
+
+async def record_segments(node, st, record):
+    """The data segment descriptors of a "segments" record, resolving
+    stored-by-reference lists."""
+    if "segs" in record:
+        return record["segs"]
+    cur = record["segs_ref"]
+    for _ in range(record["segs_depth"]):
+        parts = await asyncio.gather(*(_fetch_seg_list_chunk(node, st, d) for d in cur))
+        cur = msgpack.unpackb(b"".join(parts), raw=False)
+    return cur
+
+
+def _write_file(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------
+# retrieve
+# --------------------------------------------------------------------------
+
+async def _load_record(node, st, sK):
+    cache = os.path.join(node.config.metadir, fencode(sK))
+    value = None
+    if os.path.isfile(cache):
+        try:
+            with open(cache, "rb") as f:
+                value = fdecode(f.read())
+        except Exception:
+            value = None
+    if value is None:
+        with _stage("dht_lookup"):
+            raw = await node.client.k_find_value(sK)
+        if raw is None or isinstance(raw, dict) and "k" in raw:
+            raise LookupError("couldn't recover metadata for %s" % fencode(sK))
+        value = fdecode(raw) if isinstance(raw, str) else raw
+    if not isinstance(value, dict) or value.get("v") != FORMAT_VERSION:
+        raise ValueError("unsupported file record format for %s" % fencode(sK))
+    return st.unseal(value["r"])
+
+
+async def retrieve_file(node, key, mkey=None):
+    st = state(node)
+    sK = fdecode(key) if isinstance(key, str) else key
+    record = await _load_record(node, st, sK)
+    fmeta = record["meta"]
+    path = fmeta["path"]
+    if os.path.isfile(path):
+        # already present and identical: nothing to fetch
+        existing = await asyncio.to_thread(_hash_file, path)
+        if existing == record["sha256"]:
+            FileOpMetrics.incr("already_present")
+            _restore_attrs(path, fmeta)
+            return (path,)
+    parent = os.path.dirname(path) or "."
+    for d in _pathsplit(os.path.dirname(path)) if os.path.dirname(path) else []:
+        if not os.path.exists(d):
+            os.mkdir(d)
+            dirmeta = await node.config.getFromManifest(d)
+            if isinstance(dirmeta, dict) and "mode" in dirmeta:
+                try:
+                    os.chmod(d, dirmeta['mode'])
+                except OSError:
+                    pass
+    fd, tmp = tempfile.mkstemp(prefix=".flud-rtrv-", dir=parent)
+    try:
+        with _stage("fetch_write"):
+            await _write_contents(node, st, record, fd)
+        os.close(fd)
+        fd = None
+        result = [path]
+        if os.path.exists(path):
+            # a different version is present: keep it, save ours beside it
+            dest = path + ".recovered"
+            if os.path.exists(dest):
+                dest = "%s.recovered.%d" % (path, int(time.time()))
+            os.replace(tmp, dest)
+            _restore_attrs(dest, fmeta)
+            result.insert(0, dest)
+            return tuple(result)
+        os.replace(tmp, path)
+        _restore_attrs(path, fmeta)
+        return tuple(result)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _hash_file(path):
+    h = hashlib.sha256()
+    for chunk in _read_chunks(path, 1 << 20):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def _restore_attrs(path, fmeta):
+    try:
+        os.chown(path, fmeta['uid'], fmeta['gid'])
+    except (PermissionError, OSError, AttributeError):
+        pass
+    try:
+        os.chmod(path, stat.S_IMODE(fmeta['mode']))
+        os.utime(path, (fmeta['atim'], fmeta['mtim']))
+    except OSError:
+        pass
+
+
+async def _write_contents(node, st, record, fd):
+    kind = record["kind"]
+    if kind == "inline":
+        await asyncio.to_thread(os.write, fd, record["data"])
+    elif kind == "pack":
+        plaintext = await fetch_pack(node, st, record["pack"])
+        data = plaintext[record["off"]:record["off"] + record["len"]]
+        await asyncio.to_thread(os.write, fd, data)
+    elif kind == "segments":
+        segs = await record_segments(node, st, record)
+        sem = asyncio.Semaphore(RETRIEVE_DEPTH)
+        offsets = []
+        off = 0
+        for desc in segs:
+            offsets.append(off)
+            off += desc["len"]
+
+        async def _one(desc, offset):
+            async with sem:
+                plaintext = await fetch_segment(node, desc)
+                await asyncio.to_thread(os.pwrite, fd, plaintext, offset)
+
+        await asyncio.gather(*(_one(d, o) for d, o in zip(segs, offsets)))
+    else:
+        raise ValueError("unknown record kind %r" % kind)
+    h = await asyncio.to_thread(_hash_fd, fd)
+    if h != record["sha256"]:
+        raise RuntimeError("retrieved content hash mismatch")
+
+
+def _hash_fd(fd):
+    h = hashlib.sha256()
+    off = 0
+    while True:
+        chunk = os.pread(fd, 1 << 20, off)
+        if not chunk:
+            break
+        h.update(chunk)
+        off += len(chunk)
+    return h.hexdigest()
+
+
+async def retrieve_many(operations, concurrency=DIR_RETRIEVE_CONCURRENCY):
+    sem = asyncio.Semaphore(max(1, concurrency))
+
+    async def _one(coro):
+        async with sem:
+            return await coro
+
+    return await asyncio.gather(*(_one(c) for c in operations),
+            return_exceptions=True)
+
+
+# --------------------------------------------------------------------------
+# manifest publish / recovery
+# --------------------------------------------------------------------------
+
+def manifest_node_key(st, node_hash):
+    """Opaque DHT key for a sealed manifest tree node."""
+    return int(hashlib.sha256(b"flud-mnode-v3|" + st.vault_key + b"|"
+            + node_hash.encode("ascii")).hexdigest(), 16)
+
+
+async def publish_manifest(node):
+    """PUTM: makes this node's backup set recoverable from the network.
+
+    1. flush pending file records (so everything the manifest references
+       is published);
+    2. publish manifest tree nodes not published before (sealed, under
+       opaque keys), batched;
+    3. publish a signed, sequence-numbered root pointer under the node's
+       ID, synchronously with a write quorum.
+    """
+    st = state(node)
+    config = node.config
+    pub = publisher(node)
+    with _stage("flush_records"):
+        failed = await pub.flush()
+    if failed:
+        raise RuntimeError("%d file records could not be published" % len(failed))
+    root_hash = await config.snapshotManifestRoot()
+    if root_hash is None:
+        logger.info("no local manifest tree yet -- nothing to publish")
+        return None
+    nodes = dict(await config.walkManifestReachable(root_hash))
+    fresh = st.published_nodes.unpublished(list(nodes))
+    FileOpMetrics.incr("manifest_nodes_published", len(fresh))
+    for h in fresh:
+        sealed = st.seal({"h": h, "node": fencode(nodes[h])})
+        pub.enqueue(manifest_node_key(st, h), {"v": FORMAT_VERSION, "n": sealed})
+    with _stage("publish_tree"):
+        failed = await pub.flush()
+    if failed:
+        raise RuntimeError("%d manifest nodes could not be published" % len(failed))
+    st.published_nodes.mark(fresh)
+    pointer = make_root_pointer(config.identity, next_seq(config.metadir),
+            st.seal({"root": root_hash}))
+    with _stage("publish_root"):
+        await node.client.k_store(int(config.nodeID, 16), pointer)
+    config.manifest_cas = pointer
+    return {"fmt": 3, "root": root_hash, "published_nodes": len(fresh)}
+
+
+async def _fetch_root_pointer(node):
+    """Asks the nodes closest to our ID for our root pointer and keeps the
+    valid one with the highest sequence number (a lagging replica can't
+    roll the manifest back)."""
+    from flud.protocol.ClientDHTPrimitives import send_k_find_value
+    from flud.protocol.Membership import closest_known
+    key = int(node.config.nodeID, 16)
+    best = None
+    targets = closest_known(node, key, FludkRouting.k)
+
+    async def _ask(t):
+        try:
+            return await asyncio.wait_for(
+                    send_k_find_value(node, t[0], t[1], key), 15)
+        except Exception:
+            return None
+
+    answers = await asyncio.gather(*(_ask(t) for t in targets))
+    answers.append(await node.client.k_find_value(key))
+    for raw in answers:
+        if not isinstance(raw, str) or not raw:
+            continue
+        try:
+            value = fdecode(raw)
+        except Exception:
+            continue
+        if is_root_pointer(value) and verify_root_pointer(key, value):
+            if best is None or value["seq"] > best["seq"]:
+                best = value
+    return best
+
+
+async def retrieve_manifest(node):
+    """GETM / disaster recovery: rebuilds the local manifest tree from the
+    network, one tree level at a time (all nodes of a level in parallel)."""
+    st = state(node)
+    config = node.config
+    with _stage("fetch_root"):
+        pointer = await _fetch_root_pointer(node)
+    if pointer is None:
+        raise LookupError("no manifest published for this node")
+    root_hash = st.unseal(pointer["root"])["root"]
+    level = [root_hash]
+    seen = set()
+    fetched = 0
+    while level:
+        level = [h for h in dict.fromkeys(level) if h not in seen]
+        seen.update(level)
+
+        async def _get(h):
+            local = await config.getManifestNode(h)
+            if local is not None:
+                return h, local
+            raw = await node.client.k_find_value(manifest_node_key(st, h))
+            if not isinstance(raw, str) or not raw:
+                raise LookupError("manifest node %s not found" % h)
+            sealed = st.unseal(fdecode(raw)["n"])
+            if sealed.get("h") != h:
+                raise ValueError("manifest node %s: wrong content" % h)
+            tree_node = fdecode(sealed["node"])
+            stored = await config.putManifestNode(tree_node)
+            if stored != h:
+                raise ValueError("manifest node %s failed hash check" % h)
+            return h, tree_node
+
+        with _stage("fetch_tree"):
+            results = await asyncio.gather(*(_get(h) for h in level))
+        fetched += len(results)
+        level = []
+        for _h, tree_node in results:
+            for ref in tree_node.get("children", {}).values():
+                if isinstance(ref, dict) and "hash" in ref:
+                    level.append(ref["hash"])
+    await config.setManifestRoot(root_hash)
+    st.published_nodes.mark(list(seen))
+    return {"fmt": 3, "root": root_hash, "nodes_recovered": fetched}
+
+
+# --------------------------------------------------------------------------
+# repair
+# --------------------------------------------------------------------------
+
+def _share_len(desc):
+    ct_len = desc["len"] + 16  # GCM tag
+    piece = -(-ct_len // desc["k"]) if ct_len else 1
+    return codec.SHARE_HEADER_LEN + piece
+
+
+async def _challenge_share(node, entry, key, length):
+    """Asks a holder for the SHA-256 of the whole share and checks it
+    against the share's content address."""
+    from flud.protocol.ClientPrimitives import send_verify
+    digest = await send_verify(PeerKey.from_wire(entry[3]), node, entry[0],
+            entry[1], key, 0, length)
+    return int(digest, 16) == fdecode(key)
+
+
+async def repair_segment(node, desc):
+    """Audits one segment's shares and regenerates any that are missing or
+    corrupt onto other nodes.  No keys needed: k good shares are decoded to
+    ciphertext and re-encoded, reproducing exactly the lost share numbers.
+    Returns (lost, repaired)."""
+    st = state(node)
+    config = node.config
+    length = _share_len(desc)
+    k, n = desc["k"], desc["n"]
+
+    async def _check(share):
+        shnum, key, nid = share
+        try:
+            entry = await resolve_node(node, nid)
+            return share, await _challenge_share(node, entry, key, length)
+        except Exception:
+            return share, False
+
+    with _stage("audit"):
+        results = await asyncio.gather(*(_check(sh) for sh in desc["shares"]))
+    good = [sh for sh, ok in results if ok]
+    good_nums = {sh[0] for sh in good}
+    missing = [i for i in range(n) if i not in good_nums]
+    if not missing:
+        return 0, 0
+    FileOpMetrics.incr("shares_lost", len(missing))
+    if len(good_nums) < k:
+        logger.error("segment %s: only %d/%d shares left, can't repair",
+                desc["si"][:12], len(good_nums), k)
+        return len(missing), 0
+    # fetch k good shares and rebuild the ciphertext
+    shares = []
+    for shnum, key, nid in good:
+        if len(shares) >= k:
+            break
+        try:
+            entry = await resolve_node(node, nid)
+            data = await _get_share(node, entry, key)
+            if codec.verify_share(data, key):
+                shares.append(data)
+        except Exception:
+            continue
+    if len(shares) < k:
+        return len(missing), 0
+    ciphertext = await asyncio.to_thread(codec.erasure_decode, shares)
+    regenerated = await asyncio.to_thread(codec.erasure_encode, ciphertext, k, n)
+    # prefer nodes holding nothing of this segment; on a small network fall
+    # back to nodes that passed the audit, and only then to the ones that
+    # just failed it (a node that lost a share is suspect)
+    holders = {sh[2] for sh in good}
+    failed = {sh[2] for sh, ok in results if not ok} - holders
+    candidates = candidate_nodes(config, n)
+    ids = lambda nd: "%064x" % int(nd[2])
+    fresh = ([nd for nd in candidates if ids(nd) not in holders | failed]
+             or [nd for nd in candidates if ids(nd) not in failed]
+             or candidates)
+    placed = []
+    for i, shnum in enumerate(missing):
+        data = regenerated[shnum]
+        key = codec.share_key(data)
+        for entry in fresh[i % len(fresh):] + fresh[:i % len(fresh)]:
+            try:
+                await _put_share(node, entry, key, data)
+                placed.append([shnum, key, "%064x" % int(entry[2])])
+                break
+            except Exception:
+                continue
+    new_desc = dict(desc)
+    new_desc["shares"] = sorted(good + placed)
+    st.index.put(new_desc)
+    FileOpMetrics.incr("shares_repaired", len(placed))
+    logger.info("segment %s: %d shares lost, %d repaired", desc["si"][:12],
+            len(missing), len(placed))
+    return len(missing), len(placed)
+
+
+async def repair_once(node, sample=32):
+    st = state(node)
+    lost = repaired = 0
+    for desc in st.index.sample(sample):
+        try:
+            l, r = await repair_segment(node, desc)
+        except Exception:
+            logger.exception("repair of %s failed", desc.get("si", "?")[:12])
+            continue
+        lost += l
+        repaired += r
+    return {"lost": lost, "repaired": repaired}
+
+
+async def refresh_record_value(node, st, value):
+    """Re-seals a cached record with segment locations updated from the
+    local index (after repairs), so the republished record is current.
+    A stored-by-reference segment list is re-stored when any of its
+    descriptors changed (its chunks are content addressed)."""
+    record = st.unseal(value["r"])
+    changed = False
+
+    def _fresh(desc):
+        nonlocal changed
+        idx = st.index.get(desc["si"])
+        if idx is not None and idx["shares"] != desc["shares"]:
+            changed = True
+            return dict(desc, shares=idx["shares"])
+        return desc
+
+    if record.get("kind") == "segments" and "segs" in record:
+        record["segs"] = [_fresh(d) for d in record["segs"]]
+    elif record.get("kind") == "segments":
+        segs = [_fresh(d) for d in await record_segments(node, st, record)]
+        if changed:
+            record.pop("segs_ref")
+            record.pop("segs_depth")
+            record.update(await store_seg_list(node, st, segs))
+        else:
+            # the reference descriptors themselves may have been repaired
+            record["segs_ref"] = [_fresh(d) for d in record["segs_ref"]]
+    elif record.get("kind") == "pack":
+        record["pack"] = _fresh(record["pack"])
+    if not changed:
+        return value, False
+    return {"v": FORMAT_VERSION, "r": st.seal(record)}, True

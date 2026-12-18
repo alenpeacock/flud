@@ -72,12 +72,26 @@ def test_native_sendputf_single_file_unchanged_return_shape(flud_node):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_native_sendputf_concurrent_dispatch_faster_than_serial(flud_node):
+def test_native_sendputf_concurrent_dispatch_faster_than_serial(flud_node, monkeypatch):
     """Regression test for the bug this change fixes: dispatching over one
     shared client instance provides no real concurrency at all, since
     request() serializes every call's full round trip under self._lock.
     concurrency=8 (separate sibling connections) must be meaningfully
-    faster than concurrency=1 (forced serial) for the same file count."""
+    faster than concurrency=1 (forced serial) for the same file count.
+
+    Each store is made wait-bound (an awaited 100ms, standing in for WAN
+    round trips): with the RPC transport a tiny-file store against one
+    local node is ~CPU-only and fast, so without this the comparison would
+    measure CPU contention rather than whether dispatch is concurrent."""
+    import flud.protocol.AsyncLocal as async_local
+
+    real_store = async_local.FileOps.store_file
+
+    async def _wait_bound_store(node, fname):
+        await asyncio.sleep(0.1)
+        return await real_store(node, fname)
+
+    monkeypatch.setattr(async_local.FileOps, "store_file", _wait_bound_store)
     tmp = Path("/tmp") / ("fputf-speed-" + str(id(flud_node)))
     fast_dir = tmp / "fast"
     slow_dir = tmp / "slow"
@@ -102,7 +116,8 @@ def test_native_sendputf_concurrent_dispatch_faster_than_serial(flud_node):
         # Generous margin (any real improvement, not a specific ratio) to
         # avoid flakiness while still catching a regression to full
         # serialization.
-        assert concurrent_elapsed < serial_elapsed * 0.9, (
+        assert serial_elapsed >= n * 0.1
+        assert concurrent_elapsed < serial_elapsed * 0.6, (
             concurrent_elapsed, serial_elapsed)
     finally:
         import shutil

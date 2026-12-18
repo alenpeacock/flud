@@ -199,3 +199,91 @@ def test_ttl_cache_disabled_when_ttl_is_zero():
     cache = _TTLCache(ttl_seconds=0)
     cache.set("k1", "v1")
     assert cache.get("k1") == (False, None)
+
+
+# --- lookup termination (shortlist convergence) ---------------------------
+
+def test_shortlist_pending_only_offers_k_closest_unqueried():
+    from flud import FludkRouting
+
+    key = 0
+    frontier = _LookupFrontier(key)
+    frontier.add_many([("127.0.0.1", i, i) for i in range(1, 3 * FludkRouting.k + 1)])
+    pending = frontier.shortlist_pending(set(), set())
+    # only the k XOR-closest candidates are ever worth querying
+    assert [c[2] for c in pending] == list(range(1, FludkRouting.k + 1))
+    # queried / in-flight nodes drop out, but the shortlist itself doesn't
+    # widen -- the lookup converges instead of walking the whole network
+    pending = frontier.shortlist_pending({1, 2}, {3})
+    assert [c[2] for c in pending] == list(range(4, FludkRouting.k + 1))
+
+
+def test_shortlist_pending_replaces_failed_with_next_closest():
+    from flud import FludkRouting
+
+    key = 0
+    frontier = _LookupFrontier(key)
+    frontier.add_many([("127.0.0.1", i, i) for i in range(1, 2 * FludkRouting.k + 1)])
+    queried = set(range(2, FludkRouting.k + 1))
+    pending = frontier.shortlist_pending(queried, set(), failed_ids={1})
+    assert [c[2] for c in pending] == [FludkRouting.k + 1]
+    # everything in the shortlist answered: lookup has converged
+    assert frontier.shortlist_pending(queried | {FludkRouting.k + 1}, set(), failed_ids={1}) == []
+
+
+def _fake_network(size, bits=32, known_per_node=24, seed=7):
+    """A synthetic network: each node knows the closest nodes to itself
+    (bucket-like locality) plus a few random far nodes, and answers
+    FIND_NODE with the k closest it knows to the key."""
+    import random as _random
+    from flud import FludkRouting
+
+    rng = _random.Random(seed)
+    ids = rng.sample(range(1, 2 ** bits), size)
+    tables = {}
+    for nid in ids:
+        near = sorted((o for o in ids if o != nid), key=lambda o: o ^ nid)[:known_per_node // 2]
+        far = rng.sample([o for o in ids if o != nid], known_per_node // 2)
+        tables[nid] = set(near) | set(far)
+
+    def find(nid, key):
+        known = sorted(tables[nid], key=lambda o: o ^ key)[:FludkRouting.k]
+        return [("127.0.0.1", o % 60000 + 1, o, 3) for o in known]
+
+    return ids, tables, find
+
+
+def test_k_find_node_converges_without_visiting_whole_network(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    import flud.protocol.ClientDHTPrimitives as prim
+    from flud import FludkRouting
+
+    ids, tables, find = _fake_network(300)
+    by_port = {o % 60000 + 1: o for o in ids}
+    me = ids[0]
+    key = ids[-1] ^ 0x5A5A5A
+
+    queried = []
+
+    async def fake_send(node, host, port, k, command_name="nodes", metrics=None):
+        nid = by_port[port]
+        queried.append(nid)
+        return {"id": "%064x" % nid, "k": find(nid, k)}
+
+    monkeypatch.setattr(prim, "send_k_find_node", fake_send)
+    node = SimpleNamespace(
+        config=SimpleNamespace(
+            nodeID="%064x" % me, port=1, reputations={},
+            routing=SimpleNamespace(findNode=lambda k: find(me, k)),
+        ),
+    )
+    result = asyncio.run(prim._k_find_node_impl(node, key))
+    true_closest = sorted(ids, key=lambda o: o ^ key)[:FludkRouting.k]
+    found = [c[2] for c in result["k"]]
+    # correctness: converges on (nearly all of) the true k closest
+    assert len(set(found) & set(true_closest)) >= FludkRouting.k - 2
+    # efficiency: O(k log N)-ish queries, not O(N)
+    assert len(queried) < 40, len(queried)  # old unbounded walk: ~66
+    assert len(set(queried)) == len(queried), "no node queried twice"

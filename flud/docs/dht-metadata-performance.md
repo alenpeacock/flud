@@ -1,5 +1,17 @@
 # DHT Metadata Performance: Findings & Recommendations
 
+> **Status update:** the follow-on redesign of the file data path,
+> transport and metadata publishing is described, with before/after
+> measurements, in [`file-operation-performance.md`](file-operation-performance.md).
+> Of the tier C items below: C8 (optimistic, asynchronous completion) is
+> implemented as batched background record publishing with PUTM as the
+> commit point; C9 (consolidated metadata) as per-node packs, records
+> inside sealed per-file objects, and Provide-Sweep-style batch publishing;
+> C10's decoupling of durability from synchronous k-of-k writes as
+> erasure-coded segments with a background audit/repair loop.  The HTTP
+> endpoints, `AiohttpServer`, `BlockFile`, tarball aggregation and the
+> RSA per-request challenge referenced below no longer exist.
+
 ## Purpose
 
 flud uses a Kademlia-style DHT to store metadata about the files/objects it

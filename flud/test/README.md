@@ -46,6 +46,14 @@ K-primitive stress coverage:
 poetry run pytest -vv -m stress flud/test/test_kprimitive_stress_native.py
 ```
 
+Transport, storage pipeline and membership:
+
+```sh
+poetry run pytest -vv flud/test/test_rpc_native.py          # RPC transport
+poetry run pytest -vv flud/test/test_filestore_native.py    # v3 storage pipeline + repair
+poetry run pytest -vv flud/test/test_membership_native.py   # gossip, one-hop, batching
+```
+
 Run the native integration and stress suites together:
 
 ```sh
@@ -100,6 +108,9 @@ Useful benchmark-specific knobs:
   (defaults to `floor(k/2)+1`; remaining targets continue as best-effort background stores)
 - `--read-quorum`: with `--value-policy=quorum`, matching-response count required to return
   (defaults to `k - write_quorum + 1`, satisfying Dynamo-style `W + R > N`)
+- `--alpha` defaults to automatic: one-hop routing (all k closest known nodes
+  queried at once) when the node's membership view has at least
+  `FLUD_ONEHOP_MIN_VIEW` (default 2k) entries, else 3
 - `--cold-only` / `--warm-only`: benchmark only one routing state
 - `--attach`: benchmark an already-running emulated network instead of starting one
 
@@ -134,6 +145,51 @@ the two JSON outputs' `phases[].latency_seconds` to see how a change affects
 real-world round-trip-bound latency, not just loopback speed. The same env
 vars (`FLUD_SIM_DHT_LATENCY_MS`, `FLUD_SIM_DHT_JITTER_MS`) work with
 `start-fludnodes` for manual/interactive testing of an emulated network.
+
+## File-Operation Benchmark
+
+`fileop_benchmark.py` measures end-to-end file operations: store, re-store
+(dedup), cold retrieve, retrieve with storage nodes killed, and (with
+`--disaster-sample`) publishing the manifest and recovering everything on a
+fresh node that holds only the original identity key.  Storage nodes run
+as separate OS processes by default (`--in-process` for quick runs).
+
+```sh
+make benchmark-fileops            # 24 nodes, WAN emulation, all workloads
+make benchmark-fileops-quick      # small in-process smoke run
+poetry run python3 flud/test/fileop_benchmark.py --workloads single,large,bulk \
+    --net-latency-ms 20-150 --net-jitter-ms 15 --bw-mbps 100 \
+    --kill-nodes 4 --disaster-sample 3
+```
+
+Workloads (`--workloads`, comma separated; groups `single`, `bulk`, `all`):
+`tiny` (1 KB), `small` (64 KB), `normal` (1 MB), `normal10` (10 MB),
+`large` (`--large-mb`, default 64), `bulk-small` (many 4 KB files),
+`bulk-1mb`, `bulk-mixed` (a mixed-size tree), `modify` (re-store a large
+file after changing 1% of it).
+
+Per phase it reports wall time, MB/s, files/s, latency percentiles,
+per-stage time (`FileOpMetrics` stage timers: hash, encode, upload,
+fetch_shares, decode, ...), transport counters (RPCs by method, TCP
+connects, bytes on the wire vs logical bytes), client and storage-node CPU
+seconds, and storage amplification.  Compare two runs with:
+
+```sh
+poetry run python3 flud/test/bench_compare.py BEFORE.json AFTER.json [--fail-on-regression]
+```
+
+### Network emulation (all benchmarks, start-fludnodes)
+
+`flud/protocol/NetSim.py`, configured per node by environment:
+
+- `FLUD_SIM_NET_LATENCY_MS` / `FLUD_SIM_NET_JITTER_MS` (`--net-latency-ms`,
+  `--net-jitter-ms`): RTT added to every request, and to every new
+  connection's handshake -- so connection reuse shows up in measurements.
+- `FLUD_SIM_BW_MBPS` (`--bw-mbps`): each node's link as a FIFO pipe of the
+  given capacity.
+- `FLUD_SIM_DHT_LATENCY_MS` / `FLUD_SIM_DHT_JITTER_MS`: latency on DHT RPCs
+  only (the original DHT-benchmark knobs; superseded by the NET variables
+  when those are set).
 
 ## Custom Pytest Options
 

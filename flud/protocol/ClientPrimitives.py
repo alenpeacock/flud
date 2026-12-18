@@ -2,45 +2,120 @@
 ClientPrimitives.py (c) 2003-2006 Alen Peacock.  This program is distributed
 under the terms of the GNU General Public License (the GPL), version 3.
 
-Primitive client storage protocol
+Primitive client storage protocol: single requests to a single peer over
+the node's RPC transport (flud/protocol/rpc.py).
+
+Every primitive runs on the node's async runtime (where its PeerPool's
+connections live), reuses the persistent authenticated connection to the
+peer, and pins the peer's key when the caller knows it (nKu).  There is no
+per-request challenge/response and no double upload: a STORE streams the
+block once.
+
+Small-block aggregation (client-side tarballs flushed on a 2s debounce,
+server-side tarball merging) is gone: on a warm multiplexed connection a
+small block costs one frame round trip, so batching no longer pays for its
+latency and quadratic tar handling.
 """
 
-from http import HTTPStatus
-import binascii
-import time, os, stat, sys, logging, tarfile, gzip, asyncio, socket
-from io import StringIO, BytesIO
-import threading
-import itertools
+import asyncio
+import logging
+import os
+import socket
+from io import BytesIO, StringIO
 
-from flud.FludCrypto import FludRSA
-from flud.fencode import fencode, fdecode
 from flud.async_runtime import maybe_await
+from flud.identity import PeerKey
 
 from .FludCommUtil import *
-
-try:
-    import aiohttp
-except Exception:  # pragma: no cover - aiohttp is optional at runtime
-    aiohttp = None
+from .PeerStats import (PRIMITIVE_MAX_ATTEMPTS, RpcTimer, SOCK_IDLE_S,
+        primitive_timeout, retry_delay, transfer_timeout)
+from .rpc import (FileBody, RpcBadRequest, RpcConflict, RpcConnectionError,
+        RpcNotFound)
 
 
 logger = logging.getLogger("flud.client.op")
 loggerid = logging.getLogger("flud.client.op.id")
 loggerstor = logging.getLogger("flud.client.op.stor")
-loggerstoragg = logging.getLogger("flud.client.op.stor.agg")
 loggerrtrv = logging.getLogger("flud.client.op.rtrv")
 loggerdele = logging.getLogger("flud.client.op.dele")
 loggervrfy = logging.getLogger("flud.client.op.vrfy")
-loggerauth = logging.getLogger("flud.client.op.auth")
+
+MAXAUTHRETRY = 4      # kept for API compatibility
 
 
-def _async_diag_enabled():
-    return os.environ.get("FLUD_ASYNC_DIAG") == "1"
+def _normalize_headers(headers):
+    # retained for callers that still build HTTP-style header dicts
+    return {str(k): str(v) for k, v in headers.items()}
 
 
 async def _run_on_node_runtime(node, coro):
     return await maybe_await(node.async_runtime.submit(coro))
 
+
+def _expected(nKu):
+    if nKu is None:
+        return None
+    if isinstance(nKu, PeerKey):
+        return nKu.wire()
+    return PeerKey.from_wire(nKu).wire()
+
+
+async def _with_retries(node, host, port, op_name, fn):
+    """Runs fn() (one attempt of a primitive), retrying transport failures
+    per the PeerStats policy.  Application errors propagate immediately."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return await fn()
+        except (RpcConnectionError, asyncio.TimeoutError) as exc:
+            delay = retry_delay(exc, attempt, PRIMITIVE_MAX_ATTEMPTS)
+            if delay is None:
+                book = getattr(node, "address_book", None)
+                if book is not None and isinstance(exc, RpcConnectionError):
+                    book.failed_addr(host, port)
+                raise socket.error("%s to %s:%s failed: %s"
+                        % (op_name, host, port, exc or exc.__class__.__name__))
+            logger.info("retrying %s to %s:%s [#%d]: %s", op_name, host, port,
+                    attempt, exc)
+            await asyncio.sleep(delay)
+
+
+def _translate(exc, what):
+    if isinstance(exc, RpcNotFound):
+        return NotFoundException("Not found: %s (%s)" % (what, exc))
+    if isinstance(exc, RpcBadRequest):
+        return BadRequestException("Bad request for %s: %s" % (what, exc))
+    if isinstance(exc, RpcConflict):
+        return BadCASKeyException(str(exc))
+    return exc
+
+
+def _meta_bytes(metafile):
+    if metafile is None:
+        return None
+    if isinstance(metafile, (bytes, bytearray)):
+        return bytes(metafile)
+    if isinstance(metafile, str):
+        with open(metafile, "rb") as f:
+            return f.read()
+    if isinstance(metafile, StringIO):
+        return metafile.getvalue().encode("utf-8")
+    if isinstance(metafile, BytesIO):
+        return metafile.getvalue()
+    if hasattr(metafile, "read"):
+        try:
+            metafile.seek(0)
+        except Exception:
+            pass
+        data = metafile.read()
+        return data.encode("utf-8") if isinstance(data, str) else data
+    raise TypeError("unsupported metadata object %r" % type(metafile))
+
+
+# --------------------------------------------------------------------------
+# ID
+# --------------------------------------------------------------------------
 
 async def send_get_id(node, host, port):
     return await _run_on_node_runtime(node, _send_get_id(node, host, port))
@@ -48,78 +123,22 @@ async def send_get_id(node, host, port):
 
 async def _send_get_id(node, host, port):
     host = getCanonicalIP(host)
-    Ku = node.config.Ku.exportPublicKey()
-    url = "http://%s:%d/ID?nodeID=%s&port=%s&Ku_e=%s&Ku_n=%s" % (
-            host, port, node.config.nodeID, node.config.port, Ku['e'], Ku['n'])
-    headers = {'Fludprotocol': PROTOCOL_VERSION, 'User-Agent': 'FludClient'}
-    for timeoutcount in range(MAXTIMEOUTS):
-        try:
-            timeout = aiohttp.ClientTimeout(total=primitive_to)
-            resp = await node.async_http.request(
-                    "GET", url,
-                    headers=_normalize_headers(headers),
-                    timeout=timeout)
-            try:
-                status = resp.status
-                body = await resp.text()
-            finally:
-                resp.release()
-            if status != HTTPStatus.OK:
-                raise RuntimeError(
-                        "SENDGETID FAILED to %s:%d: server sent status %s, '%s'"
-                        % (host, port, status, body))
-            try:
-                nKu = FludRSA.importPublicKey(eval(body))
-            except Exception:
-                raise RuntimeError(
-                        "SENDGETID FAILED to %s:%d: received invalid key"
-                        % (host, port))
-            updateNode(node.client, node.config, host, port, nKu)
-            loggerid.info("SENDGETID PASSED to %s:%d", host, port)
-            return nKu
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            if timeoutcount + 1 >= MAXTIMEOUTS:
-                raise socket.error(str(exc))
+
+    async def attempt():
+        with RpcTimer(node, host, port):
+            conn = await node.peers.get(host, port)
+            await conn.call("ping", timeout=primitive_timeout(node, host, port))
+        return conn.peer_key
+
+    nKu = await _with_retries(node, host, port, "GETID", attempt)
+    updateNode(node.client, node.config, host, port, nKu)
+    loggerid.info("GETID PASSED to %s:%d", host, port)
+    return nKu
 
 
-def _build_store_form(datafile, metadata, params, skipfile):
-    data = aiohttp.FormData()
-    params_local = list(params)
-    files = []
-    if skipfile:
-        files = [(None, 'filename')]
-    elif metadata:
-        metakey = metadata[0]
-        params_local.append(('metakey', metakey))
-        metafile = metadata[1]
-        files = [(datafile, 'filename'), (metafile, 'meta')]
-    else:
-        files = [(datafile, 'filename')]
-
-    for (param, value) in params_local:
-        data.add_field(param, str(value))
-
-    for fileobj, element in files:
-        if fileobj is None:
-            data.add_field(element, b"", filename="null",
-                    content_type="application/octet-stream")
-            continue
-        if hasattr(fileobj, "read"):
-            fileobj.seek(0, 2)
-            fileobj.seek(0, 0)
-            file_bytes = fileobj.read()
-            if isinstance(file_bytes, str):
-                file_bytes = file_bytes.encode("utf-8")
-            data.add_field(element, file_bytes, filename=element,
-                    content_type="application/octet-stream")
-            continue
-        with open(fileobj, "rb") as fhandle:
-            file_bytes = fhandle.read()
-        data.add_field(element, file_bytes,
-                filename=os.path.basename(fileobj),
-                content_type="application/octet-stream")
-    return data
-
+# --------------------------------------------------------------------------
+# STORE
+# --------------------------------------------------------------------------
 
 async def send_store_request(nKu, node, host, port, datafile, metadata=None):
     return await _run_on_node_runtime(
@@ -127,143 +146,85 @@ async def send_store_request(nKu, node, host, port, datafile, metadata=None):
 
 
 async def _send_store_request(nKu, node, host, port, datafile, metadata=None):
-    if aiohttp is None:
-        raise RuntimeError("aiohttp not available for async STORE")
     host = getCanonicalIP(host)
-    headers = {'Fludprotocol': PROTOCOL_VERSION, 'User-Agent': 'FludClient'}
-    fsize = os.stat(datafile)[stat.ST_SIZE]
-    Ku = node.config.Ku.exportPublicKey()
     filekey = os.path.basename(datafile)
-    params = [('nodeID', node.config.nodeID),
-            ('Ku_e', str(Ku['e'])),
-            ('Ku_n', str(Ku['n'])),
-            ('port', str(node.config.port)),
-            ('size', str(fsize))]
-    url = "http://%s:%d/file/%s" % (host, port, filekey)
-    timeoutcount = 0
-    while True:
+    fsize = os.path.getsize(datafile)
+    args = {"key": filekey, "size": fsize}
+    if metadata:
+        args["metakey"] = str(metadata[0])
+        args["meta"] = _meta_bytes(metadata[1])
+
+    async def attempt():
         try:
-            auth_retries = 0
-            hdrs = dict(headers)
-            while True:
-                if _async_diag_enabled():
-                    loggerstor.warning("SENDSTORE async POST %s skip=%s",
-                            url, False)
-                timeout = aiohttp.ClientTimeout(total=primitive_to)
-                resp = await node.async_http.request(
-                        "POST", url,
-                        data=_build_store_form(datafile, metadata, params, False),
-                        headers=_normalize_headers(hdrs),
-                        timeout=timeout)
-                try:
-                    status = resp.status
-                    reason = resp.reason
-                    body = await resp.read()
-                finally:
-                    resp.release()
-                if _async_diag_enabled():
-                    loggerstor.warning("SENDSTORE async response %s %s %s",
-                            status, reason, url)
-                if status == HTTPStatus.UNAUTHORIZED:
-                    if auth_retries >= MAXAUTHRETRY:
-                        raise RuntimeError(
-                                "SENDSTORE unauthorized (retries exhausted)")
-                    challenge = None
-                    if body:
-                        challenge = body.decode("utf-8", errors="ignore")
-                    if not challenge:
-                        challenge = reason
-                    hdrs = answerChallenge(challenge, node.config.Kr,
-                            node.config.groupIDu, nKu.id(), hdrs)
-                    auth_retries += 1
-                    continue
-                if status == HTTPStatus.CONFLICT:
-                    raise BadCASKeyException("%s %s" % (status, reason))
-                if status != HTTPStatus.OK:
-                    raise RuntimeError(
-                            "received %s in SENDSTORE response: %s"
-                            % (status, body))
-                updateNode(node.client, node.config, host, port, nKu)
-                loggerstor.info("received SENDSTORE response from %s:%d: %s",
-                        host, port, str(body))
-                return body
-        except BadCASKeyException:
-            raise
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            timeoutcount += 1
-            if timeoutcount >= MAXTIMEOUTS:
-                raise socket.error(str(exc))
-            loggerstor.info("retrying async SENDSTORE [#%d] to %s:%d",
-                    timeoutcount, host, port)
+            return await node.peers.call(host, port, "put_block", args,
+                    body=FileBody(datafile), timeout=transfer_timeout(fsize),
+                    expected_key=_expected(nKu))
+        except (RpcNotFound, RpcBadRequest, RpcConflict) as exc:
+            raise _translate(exc, filekey)
+
+    await _with_retries(node, host, port, "STORE", attempt)
+    updateNode(node.client, node.config, host, port, nKu)
+    loggerstor.info("STORE %s to %s:%d done", filekey, host, port)
+    return b"Successful STORE"
 
 
-async def aggregate_store(nKu, node, host, port, datafile, metadata=None):
-    request = AggregateStore(nKu, node, host, port, datafile, metadata)
-    return await request.run()
+# --------------------------------------------------------------------------
+# RETRIEVE
+# --------------------------------------------------------------------------
 
-
-async def send_retrieve(nKu, node, host, port, filekey, metakey=True):
+async def send_retrieve(nKu, node, host, port, filekey, metakey=True,
+        target_dir=None):
     return await _run_on_node_runtime(
-            node, _send_retrieve(nKu, node, host, port, filekey, metakey))
+            node, _send_retrieve(nKu, node, host, port, filekey, metakey,
+                target_dir))
 
 
-async def _send_retrieve(nKu, node, host, port, filekey, metakey=True):
-    if aiohttp is None:
-        raise RuntimeError("aiohttp not available for async RETRIEVE")
+async def _send_retrieve(nKu, node, host, port, filekey, metakey=True,
+        target_dir=None):
     host = getCanonicalIP(host)
-    headers = {'Fludprotocol': PROTOCOL_VERSION, 'User-Agent': 'FludClient'}
-    Ku = node.config.Ku.exportPublicKey()
-    url = ('http://%s:%d/file/%s?nodeID=%s&port=%s&Ku_e=%s&Ku_n=%s'
-           '&metakey=%s') % (
-            host, port, filekey, node.config.nodeID, node.config.port,
-            Ku['e'], Ku['n'], metakey)
-    timeoutcount = 0
-    while True:
-        try:
-            auth_retries = 0
-            hdrs = dict(headers)
-            while True:
-                timeout = aiohttp.ClientTimeout(total=transfer_to)
-                resp = await node.async_http.request(
-                        "GET", url,
-                        headers=_normalize_headers(hdrs),
-                        timeout=timeout)
-                try:
-                    status = resp.status
-                    reason = resp.reason
-                    body = await resp.read()
-                    content_type = resp.headers.get("Content-Type", "")
-                    boundary = resp.headers.get("boundary", "")
-                finally:
-                    resp.release()
-                if status == HTTPStatus.UNAUTHORIZED:
-                    if auth_retries >= MAXAUTHRETRY:
-                        raise RuntimeError(
-                                "SENDRETRIEVE unauthorized (retries exhausted)")
-                    challenge = body.decode("utf-8", errors="ignore") if body else ""
-                    if not challenge:
-                        challenge = reason
-                    hdrs = answerChallenge(challenge, node.config.Kr,
-                            node.config.groupIDu, nKu.id(), hdrs)
-                    auth_retries += 1
-                    continue
-                if status == HTTPStatus.NOT_FOUND:
-                    raise NotFoundException("Not found: %s" % filekey)
-                if status == HTTPStatus.BAD_REQUEST:
-                    raise BadRequestException("Bad request for %s" % filekey)
-                if status != HTTPStatus.OK:
-                    raise RuntimeError(
-                            "SENDRETRIEVE FAILED: server sent status %s, '%s'"
-                            % (status, body))
-                saved = _save_retrieve_response(
-                        body, content_type, node.config.clientdir, filekey, boundary)
-                updateNode(node.client, node.config, host, port, nKu)
-                return saved
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            timeoutcount += 1
-            if timeoutcount >= MAXTIMEOUTS:
-                raise socket.error(str(exc))
+    target_dir = target_dir or node.config.clientdir
+    args = {"key": filekey}
+    if metakey is not True and metakey is not None:
+        args["metakey"] = str(metakey)
 
+    async def attempt():
+        try:
+            result, stream = await node.peers.request(host, port, "get_block",
+                    args, timeout=primitive_timeout(node, host, port),
+                    expected_key=_expected(nKu), body_idle_timeout=SOCK_IDLE_S)
+        except (RpcNotFound, RpcBadRequest, RpcConflict) as exc:
+            raise _translate(exc, filekey)
+        saved = []
+        for mk, meta in (result.get("metas") or {}).items():
+            mpath = os.path.join(target_dir, "%s.%s.meta" % (filekey, mk))
+            with open(mpath, "wb") as f:
+                f.write(meta)
+            saved.append(mpath)
+        path = os.path.join(target_dir, filekey)
+        tmp = path + ".part-" + os.urandom(4).hex()
+        try:
+            with open(tmp, "wb") as f:
+                if stream is not None:
+                    async for chunk in stream:
+                        f.write(chunk)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        saved.append(path)
+        return saved
+
+    saved = await _with_retries(node, host, port, "RETRIEVE", attempt)
+    updateNode(node.client, node.config, host, port, nKu)
+    return saved
+
+
+# --------------------------------------------------------------------------
+# DELETE
+# --------------------------------------------------------------------------
 
 async def send_delete(nKu, node, host, port, filekey, metakey):
     return await _run_on_node_runtime(
@@ -271,56 +232,28 @@ async def send_delete(nKu, node, host, port, filekey, metakey):
 
 
 async def _send_delete(nKu, node, host, port, filekey, metakey):
-    if aiohttp is None:
-        raise RuntimeError("aiohttp not available for async DELETE")
     host = getCanonicalIP(host)
-    headers = {'Fludprotocol': PROTOCOL_VERSION, 'User-Agent': 'FludClient'}
-    Ku = node.config.Ku.exportPublicKey()
-    url = ('http://%s:%d/file/%s?nodeID=%s&port=%s&Ku_e=%s&Ku_n=%s'
-           '&metakey=%s') % (
-            host, port, filekey, node.config.nodeID, node.config.port,
-            Ku['e'], Ku['n'], metakey)
-    timeoutcount = 0
-    while True:
-        try:
-            auth_retries = 0
-            hdrs = dict(headers)
-            while True:
-                timeout = aiohttp.ClientTimeout(total=primitive_to)
-                resp = await node.async_http.request(
-                        "DELETE", url,
-                        headers=_normalize_headers(hdrs),
-                        timeout=timeout)
-                try:
-                    status = resp.status
-                    reason = resp.reason
-                    body = await resp.text()
-                finally:
-                    resp.release()
-                if status == HTTPStatus.UNAUTHORIZED:
-                    if auth_retries >= MAXAUTHRETRY:
-                        raise RuntimeError(
-                                "SENDDELETE unauthorized (retries exhausted)")
-                    challenge = body or reason
-                    hdrs = answerChallenge(challenge, node.config.Kr,
-                            node.config.groupIDu, nKu.id(), hdrs)
-                    auth_retries += 1
-                    continue
-                if status == HTTPStatus.NOT_FOUND:
-                    raise NotFoundException(body or "not found")
-                if status == HTTPStatus.BAD_REQUEST:
-                    raise BadRequestException(body or "bad request")
-                if status != HTTPStatus.OK:
-                    raise RuntimeError(
-                            "SENDDELETE FAILED: server sent status %s, '%s'"
-                            % (status, body))
-                updateNode(node.client, node.config, host, port, nKu)
-                return body
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            timeoutcount += 1
-            if timeoutcount >= MAXTIMEOUTS:
-                raise socket.error(str(exc))
+    args = {"key": filekey}
+    if metakey is not None and metakey is not True:
+        args["metakey"] = str(metakey)
 
+    async def attempt():
+        try:
+            with RpcTimer(node, host, port):
+                return await node.peers.call(host, port, "delete_block", args,
+                        timeout=primitive_timeout(node, host, port),
+                        expected_key=_expected(nKu))
+        except (RpcNotFound, RpcBadRequest, RpcConflict) as exc:
+            raise _translate(exc, filekey)
+
+    await _with_retries(node, host, port, "DELETE", attempt)
+    updateNode(node.client, node.config, host, port, nKu)
+    return ""
+
+
+# --------------------------------------------------------------------------
+# VERIFY
+# --------------------------------------------------------------------------
 
 async def send_verify(nKu, node, host, port, filename, offset, length,
         meta=None):
@@ -331,424 +264,66 @@ async def send_verify(nKu, node, host, port, filename, offset, length,
 
 async def _send_verify(nKu, node, host, port, filename, offset, length,
         meta=None):
-    if aiohttp is None:
-        raise RuntimeError("aiohttp not available for async VERIFY")
     host = getCanonicalIP(host)
-    headers = {'Fludprotocol': PROTOCOL_VERSION, 'User-Agent': 'FludClient'}
     filekey = os.path.basename(filename)
-    Ku = node.config.Ku.exportPublicKey()
-    url = ('http://%s:%d/hash/%s?nodeID=%s&port=%s&Ku_e=%s&Ku_n=%s'
-           '&offset=%s&length=%s') % (
-            host, port, filekey, node.config.nodeID, node.config.port,
-            Ku['e'], Ku['n'], offset, length)
+    args = {"key": filekey, "offset": int(offset), "length": int(length)}
     if meta:
-        url += "&metakey=%s&meta=%s" % (meta[0], fencode(meta[1].read()))
-    timeoutcount = 0
-    while True:
+        args["metakey"] = str(meta[0])
+        args["meta"] = _meta_bytes(meta[1])
+
+    async def attempt():
         try:
-            auth_retries = 0
-            hdrs = dict(headers)
-            while True:
-                timeout = aiohttp.ClientTimeout(total=primitive_to)
-                resp = await node.async_http.request(
-                        "GET", url,
-                        headers=_normalize_headers(hdrs),
-                        timeout=timeout)
-                try:
-                    status = resp.status
-                    reason = resp.reason
-                    body = await resp.text()
-                finally:
-                    resp.release()
-                if status == HTTPStatus.UNAUTHORIZED:
-                    if auth_retries >= MAXAUTHRETRY:
-                        raise RuntimeError(
-                                "SENDVERIFY unauthorized (retries exhausted)")
-                    challenge = body or reason
-                    hdrs = answerChallenge(challenge, node.config.Kr,
-                            node.config.groupIDu, nKu.id(), hdrs)
-                    auth_retries += 1
-                    continue
-                if status == HTTPStatus.NOT_FOUND:
-                    raise NotFoundException(body or "not found")
-                if status == HTTPStatus.BAD_REQUEST:
-                    raise BadRequestException(body or "bad request")
-                if status != HTTPStatus.OK:
-                    raise RuntimeError(
-                            "SENDVERIFY FAILED: server sent status %s, '%s'"
-                            % (status, body))
-                updateNode(node.client, node.config, host, port, nKu)
-                return body
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            timeoutcount += 1
-            if timeoutcount >= MAXTIMEOUTS:
-                raise socket.error(str(exc))
+            with RpcTimer(node, host, port):
+                return await node.peers.call(host, port, "verify_block", args,
+                        timeout=primitive_timeout(node, host, port),
+                        expected_key=_expected(nKu))
+        except (RpcNotFound, RpcBadRequest, RpcConflict) as exc:
+            raise _translate(exc, filekey)
 
-MINSTORSIZE = 512000  # anything smaller than this tries to get aggregated
-TARFILE_TO = 2        # timeout for checking aggregated tar files
-
-MAXAUTHRETRY = 4      # number of times to retry auth
-
-# FUTURE: check flud protocol version for backwards compatibility
-# XXX: need to make sure we have appropriate timeouts for all comms.
-# FUTURE: DOS attacks.  For now, assume that network hardware can filter these 
-#      out (by throttling individual IPs) -- i.e., it isn't our problem.  If we
-#      want to defend against this at some point, we need to keep track of who
-#      is generating requests and then ignore them.
-# XXX: might want to consider some self-healing for the kademlia layer, as 
-#      outlined by this thread: 
-#      http://zgp.org/pipermail/p2p-hackers/2003-August/001348.html (should also
-#      consider Zooko's links in the parent to this post)
-# XXX: disallow requests to self.
-
-def _normalize_headers(headers):
-    norm_headers = {}
-    for key, value in headers.items():
-        if isinstance(key, bytes):
-            key = key.decode("ascii", errors="strict")
-        if isinstance(value, bytes):
-            value = value.decode("ascii", errors="strict")
-        norm_headers[str(key)] = str(value)
-    return norm_headers
+    result = await _with_retries(node, host, port, "VERIFY", attempt)
+    updateNode(node.client, node.config, host, port, nKu)
+    return result["hash"]
 
 
-def _save_retrieve_response(body, content_type, target_dir, filekey,
-        boundary_header=None):
-    content_type = content_type or "application/octet-stream"
-    parts = [p.strip() for p in content_type.split(";") if p.strip()]
-    ctype = parts[0] if parts else "application/octet-stream"
-    params = {}
-    for part in parts[1:]:
-        if "=" not in part:
-            continue
-        key, value = part.split("=", 1)
-        params[key.strip().lower()] = value.strip().strip('"')
-    ctype = ctype.lower()
-    boundary = params.get("boundary")
-    if not boundary and boundary_header:
-        boundary = str(boundary_header).strip().strip('"')
-    saved = []
+# --------------------------------------------------------------------------
+# in-memory share transfer (used by the FileStore segment pipeline)
+# --------------------------------------------------------------------------
 
-    if ctype.startswith("multipart/") and boundary:
-        marker = ("--%s" % boundary).encode("utf-8")
-        for part in body.split(marker):
-            if not part:
-                continue
-            if part.startswith(b"--"):
-                # terminating multipart boundary marker
-                continue
-            if part.startswith(b"\r\n"):
-                part = part[2:]
-            if not part:
-                continue
-            if part.endswith(b"\r\n"):
-                part = part[:-2]
-            header_blob, sep, payload = part.partition(b"\r\n\r\n")
-            if not sep:
-                continue
-            headers = {}
-            for line in header_blob.split(b"\r\n"):
-                if b":" not in line:
-                    continue
-                k, v = line.split(b":", 1)
-                headers[k.strip().lower()] = v.strip()
-            content_id = headers.get(b"content-id")
-            if not content_id:
-                continue
-            if payload.endswith(b"\r\n"):
-                payload = payload[:-2]
-            content_id = content_id.decode("utf-8", errors="replace").strip()
-            filename = os.path.join(target_dir, content_id)
-            with open(filename, "wb") as f:
-                f.write(payload)
-            saved.append(filename)
-
-    if saved:
-        return saved
-
-    filename = os.path.join(target_dir, filekey)
-    with open(filename, "wb") as f:
-        f.write(body)
-    return [filename]
-
-aggregate_waiters = {}  # a map of maps, containing waiter futures.  The
-                        # waiters for file 'x' in tarball 'y' are accessed as
-                        # aggregate_waiters['y']['x']
-aggTimeoutMap = {}   # a map of timout calls for a tarball.  The timeout for
-                     # tarball 'y' is stored in aggTimeoutMap['y']
-aggStateLock = threading.Lock()
-aggGeneration = itertools.count(1)
-def _resolve_waiter(waiter, result):
-    loop = waiter.get_loop()
-    loop.call_soon_threadsafe(waiter.set_result, result)
+async def send_put_bytes(node, host, port, key, data, nKu=None):
+    return await _run_on_node_runtime(
+            node, _send_put_bytes(node, host, port, key, data, nKu))
 
 
-def _reject_waiter(waiter, failure):
-    loop = waiter.get_loop()
-    loop.call_soon_threadsafe(waiter.set_exception, failure)
+async def _send_put_bytes(node, host, port, key, data, nKu=None):
+    host = getCanonicalIP(host)
 
-
-class AggregateStore:
-
-    # XXX: if multiple guys store the same file, we're going to get into bad
-    # completion state (the except clause in failTarfiles).  Need to catch this
-    # as it happens... (this happens e.g. for small files with the same
-    # filehash, e.g, 0-byte files, file copies etc).  Should fix this in
-    # FludClient -- non-aggregated store has a similar problem (encoded file
-    # chunks get deleted out from under successive STOR ops for the same
-    # chunk, i.e. from two concurrent STORs of the same file contents)
-    def __init__(self, nKu, node, host, port, datafile, metadata):
-        self.nKu = nKu
-        self.node = node
-        self.host = host
-        self.port = port
-        self.datafile = datafile
-        self.metadata = metadata
-        tarbase = os.path.join(node.config.clientdir, nKu.id()) \
-                + '-' + host + '-' + str(port)
-        tarfilename = tarbase + ".tar"
-        loggerstoragg.debug("tarfile name is %s" % tarfilename)
-        with aggStateLock:
-            if tarfilename in aggregate_waiters and not os.path.exists(tarfilename):
-                tarfilename = "%s.%d.tar" % (tarbase, next(aggGeneration))
-                loggerstoragg.debug("using fresh tarfile generation %s",
-                        tarfilename)
-            create_tar = not os.path.exists(tarfilename) \
-                    or tarfilename not in aggregate_waiters
-            if create_tar:
-                loggerstoragg.debug("creating tarfile %s to append %s"
-                        % (tarfilename, datafile))
-                tar = tarfile.open(tarfilename, "w")
-                aggregate_waiters[tarfilename] = {}
-            else:
-                loggerstoragg.debug("opening tarfile %s to append %s"
-                        % (tarfilename, datafile))
-                tar = tarfile.open(tarfilename, "a")
-            try:
-                if os.path.basename(datafile) not in tar.getnames():
-                    loggerstoragg.info("adding datafile %s to tarball, %s"
-                            % (os.path.basename(datafile), tar.getnames()))
-                    loggerstoragg.debug("adding data to tarball")
-                    tar.add(datafile, os.path.basename(datafile))
-                else:
-                    loggerstoragg.info("skip adding datafile %s to tarball"
-                            % datafile)
-
-                if metadata:
-                    metafilename = "%s.%s.meta" % (os.path.basename(datafile),
-                            metadata[0])
-                    loggerstoragg.debug("metadata filename is %s" % metafilename)
-                    try:
-                        if isinstance(metadata[1], StringIO):
-                            loggerstoragg.debug("metadata is StringIO")
-                            tinfo = tarfile.TarInfo(metafilename)
-                            meta_bytes = metadata[1].getvalue()
-                            if isinstance(meta_bytes, str):
-                                meta_bytes = meta_bytes.encode("utf-8")
-                            metaio = BytesIO(meta_bytes)
-                            tinfo.size = len(meta_bytes)
-                            tar.addfile(tinfo, metaio)
-                        elif isinstance(metadata[1], BytesIO):
-                            loggerstoragg.debug("metadata is BytesIO")
-                            tinfo = tarfile.TarInfo(metafilename)
-                            metadata[1].seek(0,2)
-                            tinfo.size = metadata[1].tell()
-                            metadata[1].seek(0,0)
-                            tar.addfile(tinfo, metadata[1])
-                        else:
-                            loggerstoragg.debug("metadata is file")
-                            tar.add(metadata[1], metafilename)
-                    except:
-                        import traceback
-                        loggerstoragg.debug("exception while adding metadata to"
-                                " tarball")
-                        print(sys.exc_info()[2])
-                        traceback.print_exc()
-            finally:
-                tar.close()
-
-            loggerstoragg.debug("prepping waiter future")
-            waiter = asyncio.get_running_loop().create_future()
-            self.future = waiter
-            loggerstoragg.debug("adding waiter on %s for %s"
-                    % (tarfilename, datafile))
-            try:
-                aggregate_waiters[tarfilename][os.path.basename(datafile)].append(
-                        waiter)
-            except KeyError:
-                aggregate_waiters[tarfilename][os.path.basename(datafile)] \
-                        = [waiter]
-        self.resetTimeout(tarfilename, nKu, node, host, port)
-
-    async def run(self):
-        return await self.future
-
-    def resetTimeout(self, tarball, nKu, node, host, port):
-        loggerstoragg.debug("in resetTimeout...")
-        self._resetAsyncTimeout(tarball, nKu, node, host, port)
-
-    def _resetAsyncTimeout(self, tarball, nKu, node, host, port):
-        runtime = node.async_runtime
-        if not os.path.exists(tarball):
-            return
-
-        def _schedule():
-            handle = aggTimeoutMap.get(tarball)
-            if handle is not None:
-                handle.cancel()
-            should_delay = os.path.exists(tarball) and \
-                    os.stat(tarball)[stat.ST_SIZE] < MINSTORSIZE
-            delay = TARFILE_TO if should_delay else 0
-            aggTimeoutMap[tarball] = runtime.loop.call_later(
-                    delay,
-                    lambda: runtime.submit(
-                        self._sendTarAsync(tarball, nKu, node, host, port)))
-
-        runtime.loop.call_soon_threadsafe(_schedule)
-
-    def _prepareTarball(self, tarball):
-        work_tarball = tarball + ".sending"
-        with aggStateLock:
-            if not os.path.exists(tarball):
-                raise FileNotFoundError(tarball)
-            if os.path.exists(work_tarball):
-                os.remove(work_tarball)
-            os.rename(tarball, work_tarball)
-        gtarball = tarball+".gz"
-        gtar = gzip.GzipFile(gtarball, 'wb')
+    async def attempt():
         try:
-            with open(work_tarball, 'rb') as src:
-                gtar.write(src.read())
-        finally:
-            gtar.close()
-        os.remove(work_tarball)
-        return gtarball
-        
-    async def _sendTarAsync(self, tarball, nKu, node, host, port):
-        loggerstoragg.info(
-                "aggregation op triggered, sending tarfile %s.gz to %s:%d (async)"
-                % (tarball, host, port))
+            return await node.peers.call(host, port, "put_block",
+                    {"key": key, "size": len(data)}, body=data,
+                    timeout=transfer_timeout(len(data)),
+                    expected_key=_expected(nKu))
+        except (RpcNotFound, RpcBadRequest, RpcConflict) as exc:
+            raise _translate(exc, key)
+
+    return await _with_retries(node, host, port, "PUT", attempt)
+
+
+async def send_get_bytes(node, host, port, key, nKu=None):
+    return await _run_on_node_runtime(
+            node, _send_get_bytes(node, host, port, key, nKu))
+
+
+async def _send_get_bytes(node, host, port, key, nKu=None):
+    host = getCanonicalIP(host)
+
+    async def attempt():
         try:
-            gtarball = await asyncio.to_thread(self._prepareTarball, tarball)
-            result = await _send_store_request(nKu, node, host, port, gtarball)
-        except Exception as exc:
-            self.failTarfiles(exc, tarball)
-            return None
-        self.completeTarfiles(result, tarball)
-        return result
+            result, stream = await node.peers.request(host, port, "get_block",
+                    {"key": key}, timeout=primitive_timeout(node, host, port),
+                    expected_key=_expected(nKu), body_idle_timeout=SOCK_IDLE_S)
+        except (RpcNotFound, RpcBadRequest, RpcConflict) as exc:
+            raise _translate(exc, key)
+        return await stream.read_all() if stream is not None else b""
 
-    # XXX: make aggregate_waiters use a non-.tar key, so that we don't have to
-    # keep passing 'tarball' around (since we removed it and are really only
-    # interested in gtarball now, use gtarball at the least)
-    def completeTarfiles(self, result, tarball):
-        loggerstoragg.debug("completeTarfiles")
-        gtarball = tarball+".gz"
-        tar = tarfile.open(gtarball, "r:gz")
-        waiters = []
-        try: 
-            for tarinfo in tar:
-                if tarinfo.name[-5:] != '.meta':
-                    waiter_list = aggregate_waiters[tarball].pop(tarinfo.name) 
-                    loggerstoragg.debug("completing %s in %s (%d waiters)" 
-                            % (tarinfo.name, tarball, len(waiter_list)))
-                    waiters.extend(waiter_list)
-        except KeyError:
-            loggerstoragg.warning("aggregate_waiters has keys: %s" 
-                    % str(list(aggregate_waiters.keys())))
-            loggerstoragg.warning("aggregate_waiters[%s] has keys: %s" % (tarball, 
-                    str(list(aggregate_waiters[tarball].keys()))))
-        tar.close()
-        with aggStateLock:
-            aggregate_waiters.pop(tarball, None)
-            handle = aggTimeoutMap.pop(tarball, None)
-        if handle is not None and hasattr(handle, "cancel"):
-            try:
-                handle.cancel()
-            except Exception:
-                pass
-        loggerstoragg.debug("deleting tarball %s" % gtarball)
-        os.remove(gtarball)
-        for waiter in waiters:
-            _resolve_waiter(waiter, result)
-
-    def failTarfiles(self, failure, tarball):
-        loggerstoragg.debug("failTarfiles")
-        gtarball = tarball+".gz"
-        tar = tarfile.open(gtarball, "r:gz")
-        waiters = []
-        try: 
-            for tarinfo in tar:
-                waiter_list = aggregate_waiters[tarball].pop(tarinfo.name) 
-                loggerstoragg.debug("failing %s in %s (%d waiters)"
-                        % (tarinfo.name, tarball, len(waiter_list)))
-                waiters.extend(waiter_list)
-        except KeyError:
-            loggerstoragg.warning("aggregate_waiters has keys: %s" 
-                    % str(list(aggregate_waiters.keys())))
-            loggerstoragg.warning("aggregate_waiters[%s] has keys: %s" % (tarball, 
-                    str(list(aggregate_waiters[tarball].keys()))))
-        tar.close()
-        with aggStateLock:
-            aggregate_waiters.pop(tarball, None)
-            handle = aggTimeoutMap.pop(tarball, None)
-        if handle is not None and hasattr(handle, "cancel"):
-            try:
-                handle.cancel()
-            except Exception:
-                pass
-        loggerstoragg.debug("NOT deleting tarball %s (for debug)" % gtarball)
-        #os.remove(gtarball)
-        for waiter in waiters:
-            _reject_waiter(waiter, failure)
-
-def _normalize_challenge(challenge):
-    if isinstance(challenge, bytes):
-        challenge = challenge.decode("utf-8", errors="replace")
-    challenge = str(challenge).strip()
-    lower = challenge.lower()
-    if lower.startswith("challenge"):
-        parts = challenge.split("=", 1)
-        if len(parts) == 2:
-            challenge = parts[1].strip()
-    return challenge
-
-def answerChallenge(challenge, Kr, groupIDu, sID, headers={}):
-    loggerauth.debug("got challenge: '%s'" % challenge)
-    challenge = _normalize_challenge(challenge)
-    loggerauth.debug("normalized challenge: '%s'" % challenge)
-    sID = binascii.unhexlify(sID)
-    challenge = (fdecode(challenge),)
-    response = fencode(Kr.decrypt(challenge))
-    # XXX: RSA.decrypt won't restore leading 0's.  This causes
-    #      some challenges to fail when they shouldn't -- solved for now
-    #      on the server side by generating non-0 leading challenges.
-    loggerauth.debug("decrypted challenge to %s" % response)
-    responseID = fdecode(response)[:len(sID)]
-    loggerauth.debug("  response id: %s" % fencode(responseID))
-    if responseID != sID:
-        # fail the op.
-        # If we don't do this, we may be allowing the server to build a
-        # dictionary useful for attack.  The attack is as follows: node A
-        # (server) collects a bunch of un-IDed challenge/response pairs by
-        # issuing challenges to node B (client).  Then node A uses those
-        # responses to pose as B to some other server C.  This sounds
-        # farfetched, in that such a database would need to be huge, but in
-        # reality, such an attack can happen in real-time, with node A
-        # simultaneously serving requests from B, relaying challenges from C to
-        # B, and then responding with B's responses to C to gain resources
-        # there as an imposter.  The ID string prevents this attack.
-
-        # XXX: trust-- (must go by ip:port, since ID could be innocent)
-        raise ImposterException("node %s is issuing invalid challenges --"
-                " claims to have id=%s" % (fencode(sID), fencode(responseID)))
-    response = fdecode(response)[len(sID):]
-    loggerauth.debug("  challenge response: '%s'" % fencode(response))
-    response = fencode(response)+":"+groupIDu
-    loggerauth.debug("response:groupIDu=%s" % response)
-    if isinstance(response, str):
-        response = response.encode("utf-8")
-    response = binascii.b2a_base64(response)
-    loggerauth.debug("b64(response:groupIDu)=%s" % response)
-    response = b"Basic " + response.strip()
-    headers['Authorization'] = response
-    return headers 
+    return await _with_retries(node, host, port, "GET", attempt)

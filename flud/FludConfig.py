@@ -10,6 +10,7 @@ import configparser
 
 import flud.FludCrypto as FludCrypto
 from flud.FludCrypto import FludRSA
+from flud.identity import NodeIdentity, group_proof
 from flud.FludkRouting import kRouting
 from flud.fencode import fencode, fdecode
 
@@ -119,6 +120,21 @@ class FludDebugLogFilter(logging.Filter):
 
 # XXX: refactor out the try/except stuff that could be done with has_key()
 
+_MANIFEST_DB_LOCK = threading.RLock()
+
+
+def _manifest_db_locked(fn):
+    """The manifest's sqlite connection is shared by worker threads
+    (asyncio.to_thread), e.g. GETM storing a whole tree level in parallel;
+    sqlite connections aren't safe for concurrent use, so serialize."""
+    def wrapper(self, *args, **kwargs):
+        with _MANIFEST_DB_LOCK:
+            return fn(self, *args, **kwargs)
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
 class FludConfig:
     """
     Handles configuration for Flud nodes.  Most persistent settings live in
@@ -144,8 +160,8 @@ class FludConfig:
                                                   # moved to a SQLite-backed
                                                   # tree (see manifest_tree_lock)
         self.manifest_cas = None  # last-published manifest DHT pointer value
-                                   # (a {"fmt":2,"root":...} dict once published
-                                   # -- see FludFileOperations.UpdateManifest),
+                                   # (a signed fmt-3 root pointer once published
+                                   # -- see FileStore.publish_manifest),
                                    # used by the DHT republish loop (FludNode.py)
         self.manifest_tree_lock = None  # lazy asyncio.Lock; see
                                          # _manifest_tree_lock()
@@ -207,6 +223,16 @@ class FludConfig:
 
         self.Kr, self.Ku, self.nodeID, self.groupIDr, self.groupIDu \
                 = self._getID()
+        # transport identity (Ed25519): defines this node's ID.  The RSA
+        # Ku/Kr pair above is still used locally for sealing file keys and
+        # metadata and for local-client auth, but is no longer sent to (or
+        # checked by) other nodes.
+        self.identity = NodeIdentity.load_or_create(
+                os.path.join(self.fludhome, "identity.key"))
+        self.nodeID = self.identity.node_id
+        self.groupIDu = group_proof(self.identity.pub.hex(), self.groupIDr)
+        self._setconf("identification", "nodeID", self.nodeID)
+        self._setconf("identification", "groupIDu", self.groupIDu)
         logger.debug('Kr = %s' % self.Kr.exportPrivateKey())
         logger.debug('Ku = %s' % self.Ku.exportPublicKey())
         logger.debug('nodeID = %s' % self.nodeID)
@@ -225,7 +251,7 @@ class FludConfig:
                 % [v for v in dir(TrustDeltas) if v[0] != '_'])
 
         self.routing = kRouting((socket.getfqdn(), self.port,
-                int(self.nodeID, 16), self.Ku.exportPublicKey()['n']))
+                int(self.nodeID, 16), self.identity.peer_key.wire()))
 
         self.storedir, self.generosity, self.minoffer = self._getStoreConf()
         if not os.path.isdir(self.storedir):
@@ -524,14 +550,14 @@ class FludConfig:
         if mygroup == None:
             mygroup = self.groupIDu
         if nodeID not in self.nodes:
-            self.nodes[nodeID] = {'host': host, 'port': port, 
-                    'Ku': Ku.exportPublicKey(), 'mygroup': mygroup}
+            self.nodes[nodeID] = {'host': host, 'port': port,
+                    'Ku': Ku.wire(), 'mygroup': mygroup}
             #logger.log(logging.DEBUG, "nodes: " % str(self.nodes))
             # XXX: disabled nodes saving
             #for k in self.nodes:
             #   self._setconf('nodes', k, self.nodes[k])
-            n = self.routing.insertNode((host, int(port), int(nodeID, 16), 
-                Ku.exportPublicKey()['n']))
+            n = self.routing.insertNode((host, int(port), int(nodeID, 16),
+                Ku.wire()))
             if n != None:
                 logger.warn("need to ping %s for LRU in routing table!" 
                         % str(n))
@@ -539,8 +565,7 @@ class FludConfig:
                 #      and when one of the nodes needs replaced (future query)
                 #      replace it with one of these. Sec 4.1
                 self.routing.replacementCache.insertNode(
-                        (host, int(port), int(nodeID, 16),
-                            Ku.exportPublicKey()['n']))
+                        (host, int(port), int(nodeID, 16), Ku.wire()))
             self.reputations[int(nodeID,16)] = TrustDeltas.INITIAL_SCORE
             # XXX: no management of reputations size: need to manage as a cache
     
@@ -634,8 +659,8 @@ class FludConfig:
     # its children (a bare (sK, timestamp) tuple for a file child, or a
     # {"hash": ...} reference for a subdirectory child); only the root's
     # hash is a mutable pointer. Locally cached in a small SQLite db
-    # (metadir/manifest.db); the same node objects are individually
-    # k_store'd to the DHT (see FludFileOperations.UpdateManifest). See
+    # (metadir/manifest.db); the same node objects are published to the DHT
+    # sealed, under opaque keys (see FileStore.publish_manifest). See
     # flud/docs/dht-metadata-performance.md tier B for the design rationale.
     #
     # updateManifest/getFromManifest/deleteFromManifest keep their original
@@ -692,6 +717,7 @@ class FludConfig:
         }
         return FludCrypto.hashstring(fencode(canonical))
 
+    @_manifest_db_locked
     def _manifest_get_node_sync(self, node_hash):
         if node_hash is None:
             return None
@@ -702,6 +728,7 @@ class FludConfig:
             return None
         return fdecode(row[0])
 
+    @_manifest_db_locked
     def _manifest_put_node_sync(self, node):
         node_hash = self._manifest_node_hash(node)
         db = self._manifest_db_connect()
@@ -714,6 +741,7 @@ class FludConfig:
         db.commit()
         return node_hash
 
+    @_manifest_db_locked
     def _manifest_get_root_sync(self):
         db = self._manifest_db_connect()
         row = db.execute("SELECT root_hash FROM root WHERE id = 0").fetchone()
@@ -721,6 +749,7 @@ class FludConfig:
             return None
         return row[0]
 
+    @_manifest_db_locked
     def _manifest_set_root_sync(self, node_hash):
         db = self._manifest_db_connect()
         db.execute(

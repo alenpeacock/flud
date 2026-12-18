@@ -15,7 +15,10 @@ from bisect import *
 import logging
 
 #k = 5          # This is the max depth of a kBucket
-k = 12          # This is the max depth of a kBucket.  k is generally used as
+k = 16          # Max depth of a kBucket, and the DHT replication factor for
+                # file records, inline files, manifest nodes and the root
+                # pointer (16 replicas: survives 15 node losses, matching the
+                # 15-of-30 erasure code in codec.py).  k is generally used as
                 # the replication factor, too (because findNode returns k
                 # entries), but this is determined by a higher layer.
 a = 3          # alpha, the system-wide concurrency parameter

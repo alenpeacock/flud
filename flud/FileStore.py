@@ -139,6 +139,54 @@ class PublishedNodes:
             self._db.execute("DELETE FROM published_nodes")
 
 
+class RecoveryQueue:
+    """File records still to be re-indexed after a disaster recovery (see
+    index_record and HolderMonitor.py).  Persistent, so an interrupted
+    rebuild resumes."""
+
+    _CHECK = ""     # pseudo-key: recovered segments need a health check
+
+    def __init__(self, metadir):
+        self._db = sqlite3.connect(os.path.join(metadir, "segments.db"),
+                check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA synchronous=NORMAL")
+        self._db.execute("CREATE TABLE IF NOT EXISTS recovery ("
+                "key TEXT PRIMARY KEY, retry_at REAL NOT NULL DEFAULT 0)")
+        self._lock = threading.Lock()
+
+    def add(self, keys):
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._db.executemany("INSERT OR REPLACE INTO recovery (key) VALUES (?)",
+                    [(k,) for k in keys])
+            self._db.execute("COMMIT")
+
+    def due(self, now):
+        """Keys of records to (re)try now."""
+        with self._lock:
+            return [r[0] for r in self._db.execute("SELECT key FROM recovery "
+                    "WHERE key<>? AND retry_at<=?", (self._CHECK, now))]
+
+    def retry(self, key, at):
+        with self._lock:
+            self._db.execute("UPDATE recovery SET retry_at=? WHERE key=?", (at, key))
+
+    def done(self, key):
+        with self._lock:
+            self._db.execute("DELETE FROM recovery WHERE key=?", (key,))
+
+    def want_check(self):
+        self.add([self._CHECK])
+
+    def check_wanted(self):
+        with self._lock:
+            return self._db.execute("SELECT 1 FROM recovery WHERE key=?",
+                    (self._CHECK,)).fetchone() is not None
+
+    def check_done(self):
+        self.done(self._CHECK)
+
+
 class SegmentIndex:
     """Local index of segments this node has stored: SI -> descriptor.
     Lets re-stored/modified files skip segments already on the network.
@@ -223,6 +271,23 @@ class SegmentIndex:
                     "WHERE misses>=? AND down_since<=?",
                     (NODE_MIN_MISSES, now - NODE_GRACE_S))}
 
+    def down(self):
+        """IDs of holders that failed their latest reachability check."""
+        with self._lock:
+            return {r[0] for r in self._db.execute(
+                    "SELECT nid FROM holders WHERE misses>0")}
+
+    def endangered(self, nids):
+        """Segments that, without the shares on these nodes, are below the
+        level at which repair doesn't wait for the grace period."""
+        found = []
+        for si in self.held_by(nids):
+            desc = self.get(si)
+            left = {sh[0] for sh in desc["shares"] if sh[2] not in nids}
+            if len(left) < repair_floor(desc["k"], desc["n"]):
+                found.append(si)
+        return found
+
     def held_by(self, nids):
         """Storage indexes of segments with shares on any of these nodes,
         those on the most of them first."""
@@ -250,13 +315,17 @@ class SegmentIndex:
                     (int(count),)).fetchall()
         return [msgpack.unpackb(r[0], raw=False) for r in rows]
 
-    def put(self, desc):
+    def put(self, desc, replace=True):
+        """Returns whether the index changed; with replace=False an existing
+        entry is kept (it may be newer than desc)."""
         blob = msgpack.packb({k: v for k, v in desc.items() if k != "key"},
                 use_bin_type=True)
         with self._transaction():
             old = self._db.execute("SELECT rowid, descriptor FROM segments "
                     "WHERE si=?", (desc["si"],)).fetchone()
             if old is not None:
+                if not replace:
+                    return False
                 self._unlink(old[0], msgpack.unpackb(old[1], raw=False))
             # an upsert, not REPLACE: the rowid must stay the same
             self._db.execute("INSERT INTO segments VALUES (?,?,?) ON CONFLICT(si) "
@@ -266,6 +335,7 @@ class SegmentIndex:
             seg = self._db.execute("SELECT rowid FROM segments WHERE si=?",
                     (desc["si"],)).fetchone()[0]
             self._link(seg, desc)
+        return True
 
     def close(self):
         with self._lock:
@@ -303,6 +373,7 @@ class FileStoreState:
         self.secret = codec.convergence_secret(config.groupIDr)
         self.index = SegmentIndex(config.metadir)
         self.published_nodes = PublishedNodes(config.metadir)
+        self.recovery = RecoveryQueue(config.metadir)
         self.inflight_segments = {}   # si -> Future(descriptor)
         self.repairing = set()        # si being repaired
         self.pack_cache = _LRUBytes(PACK_CACHE_BYTES)
@@ -810,13 +881,16 @@ async def _fetch_seg_list_chunk(node, st, desc):
     return chunk
 
 
-async def record_segments(node, st, record):
+async def record_segments(node, st, record, refs=None):
     """The data segment descriptors of a "segments" record, resolving
-    stored-by-reference lists."""
+    stored-by-reference lists.  Descriptors of the segments holding the
+    lists themselves are appended to `refs`, if given."""
     if "segs" in record:
         return record["segs"]
     cur = record["segs_ref"]
     for _ in range(record["segs_depth"]):
+        if refs is not None:
+            refs.extend(cur)
         parts = await asyncio.gather(*(_fetch_seg_list_chunk(node, st, d) for d in cur))
         cur = msgpack.unpackb(b"".join(parts), raw=False)
     return cur
@@ -833,7 +907,8 @@ def _write_file(path, data):
 # retrieve
 # --------------------------------------------------------------------------
 
-async def _load_record(node, st, sK):
+async def _load_record_value(node, sK):
+    """The sealed record stored under sK, and whether it was cached."""
     cache = os.path.join(node.config.metadir, fencode(sK))
     value = None
     if os.path.isfile(cache):
@@ -842,7 +917,8 @@ async def _load_record(node, st, sK):
                 value = fdecode(f.read())
         except Exception:
             value = None
-    if value is None:
+    cached = value is not None
+    if not cached:
         with _stage("dht_lookup"):
             raw = await node.client.k_find_value(sK)
         if raw is None or isinstance(raw, dict) and "k" in raw:
@@ -850,7 +926,32 @@ async def _load_record(node, st, sK):
         value = fdecode(raw) if isinstance(raw, str) else raw
     if not isinstance(value, dict) or value.get("v") != FORMAT_VERSION:
         raise ValueError("unsupported file record format for %s" % fencode(sK))
+    return value, cached
+
+
+async def _load_record(node, st, sK):
+    value, _cached = await _load_record_value(node, sK)
     return st.unseal(value["r"])
+
+
+async def index_record(node, st, sK):
+    """Restores what this node knew about one stored file before a disaster
+    recovery: the cached record (which is what gets republished) and the
+    index entries of its segments (which is what gets monitored and
+    repaired).  Returns how many segments were new to the index."""
+    value, cached = await _load_record_value(node, sK)
+    record = st.unseal(value["r"])
+    descs = []
+    if record["kind"] == "pack":
+        descs = [record["pack"]]
+    elif record["kind"] == "segments":
+        descs = list(await record_segments(node, st, record, refs=descs)) + descs
+    if not cached:
+        await asyncio.to_thread(_write_file,
+                os.path.join(node.config.metadir, fencode(sK)),
+                fencode(value).encode("utf-8"))
+    return await asyncio.to_thread(
+            lambda: sum(st.index.put(d, replace=False) for d in descs))
 
 
 async def retrieve_file(node, key, mkey=None):
@@ -1061,7 +1162,9 @@ async def _fetch_root_pointer(node):
 
 async def retrieve_manifest(node):
     """GETM / disaster recovery: rebuilds the local manifest tree from the
-    network, one tree level at a time (all nodes of a level in parallel)."""
+    network, one tree level at a time (all nodes of a level in parallel).
+    The files' records are then re-indexed in the background, so that their
+    segments are monitored and repaired again (see HolderMonitor.py)."""
     st = state(node)
     config = node.config
     with _stage("fetch_root"):
@@ -1071,6 +1174,7 @@ async def retrieve_manifest(node):
     root_hash = st.unseal(pointer["root"])["root"]
     level = [root_hash]
     seen = set()
+    records = set()
     fetched = 0
     while level:
         level = [h for h in dict.fromkeys(level) if h not in seen]
@@ -1100,8 +1204,14 @@ async def retrieve_manifest(node):
             for ref in tree_node.get("children", {}).values():
                 if isinstance(ref, dict) and "hash" in ref:
                     level.append(ref["hash"])
+                elif isinstance(ref, tuple) and len(ref) == 2:
+                    records.add(fencode(ref[0]))
+    await asyncio.to_thread(st.recovery.add, records)
     await config.setManifestRoot(root_hash)
+    # keep the root pointer republished, as if we had published it
+    config.manifest_cas = pointer
     st.published_nodes.mark(list(seen))
+    node.check_holders_soon()
     return {"fmt": 3, "root": root_hash, "nodes_recovered": fetched}
 
 
@@ -1113,6 +1223,12 @@ def _share_len(desc):
     ct_len = desc["len"] + 16  # GCM tag
     piece = -(-ct_len // desc["k"]) if ct_len else 1
     return codec.SHARE_HEADER_LEN + piece
+
+
+def repair_floor(k, n):
+    """With fewer good shares than this, half of a segment's loss tolerance
+    is used up, and it is repaired without waiting for the grace period."""
+    return k + (n - k + 1) // 2
 
 
 async def _challenge_share(node, entry, key, length):
@@ -1170,7 +1286,7 @@ async def _repair_segment(node, st, desc):
     good = [sh for sh, status in results if status == "ok"]
     good_nums = {sh[0] for sh in good}
     missing = [i for i in range(n) if i not in good_nums]
-    if len(good_nums) >= k + (n - k + 1) // 2:
+    if len(good_nums) >= repair_floor(k, n):
         waiting = {sh[0] for sh, status in results if status == "unreachable"}
         missing = [i for i in missing if i not in waiting]
     if not missing:

@@ -220,9 +220,16 @@ Pipeline depth is bounded, and no temp files are written on the client.
   `FLUD_REPAIR_INTERVAL_S` = 1 hour) is still the only way to notice a
   node that stays up but loses or corrupts shares, and is slow to cover a
   large backup.
-- After a disaster recovery the segment index starts empty, so a recovered
-  node doesn't monitor or repair its old segments until the files are
-  stored again.
+- **After a disaster recovery** (GETM), monitoring and repair restart on
+  their own. In the background, the node fetches every file record in the
+  recovered manifest, and from them rebuilds its segment index and its
+  local record copies (which periodic republishing needs).
+  - Progress is kept on disk, so a restart resumes it. A record that can't
+    be fetched is retried an hour later.
+  - Segments that have already used up more than half of their loss
+    tolerance are then repaired immediately. For the rest, the grace
+    period starts over, as the recovered node can't know how long a holder
+    has been down.
 
 **Convergent dedup at segment granularity.**
 - Unchanged segments of a re-stored or modified file are found in the

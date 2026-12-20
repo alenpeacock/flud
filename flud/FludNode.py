@@ -65,6 +65,7 @@ class FludNode(object):
         self._async_tasks = []
         self._background_dht_tasks = set()
         self._republish_wake = asyncio.Event()
+        self._holder_wake = asyncio.Event()
         self.dht_cache = _TTLCache(_default_cache_ttl_seconds())
 
     def _initLogger(self):
@@ -98,6 +99,10 @@ class FludNode(object):
     def republish_soon(self):
         """Runs the next republish cycle now (call on the node's runtime)."""
         self._republish_wake.set()
+
+    def check_holders_soon(self):
+        """Runs the next holder check now (call on the node's runtime)."""
+        self._holder_wake.set()
 
     async def _republish_owned_values(self):
         """Periodically re-publishes the DHT values this node owns, so

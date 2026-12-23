@@ -294,6 +294,8 @@ metadata, segment keys and share locations.
   X's key and has a higher sequence number. Unsigned overwrites, forgeries
   and rollbacks are all refused.
 - GETM takes the highest valid sequence number among the replicas.
+- The last published pointer is also saved in `metadir/root.pointer`, so a
+  node keeps republishing it after a restart.
 
 **Audit and repair** (`FileStore.repair_once`, every hour by default).
 - Each cycle samples segments this node stored and challenges every holder

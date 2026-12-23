@@ -389,6 +389,51 @@ def test_root_pointer_rejects_unsigned_forged_and_stale_writes(flud_node):
     assert recovered["fmt"] == 3
 
 
+def test_root_pointer_is_republished_after_restart(monkeypatch, tmp_path):
+    """The pointer survives a restart on disk, so a node whose replicas
+    have dropped it puts it back without another PUTM."""
+    from flud.test._standalone import start_test_node
+
+    monkeypatch.setenv("FLUDHOME", str(tmp_path / ".flud"))
+    node = start_test_node()
+    try:
+        async def _publish():
+            await node.config.updateManifest("/r/f.txt", (b"sKr", 1))
+            return await fileops.update_manifest(node)
+        root = _run(_publish())["root"]
+        pointer = node.config.manifest_cas
+        kstoredir, saved = node.config.kstoredir, os.path.join(
+                node.config.metadir, "root.pointer")
+    finally:
+        node.stop()
+    # the network (here, just this node) forgets everything
+    shutil.rmtree(kstoredir)
+
+    node = start_test_node()
+    try:
+        assert node.config.manifest_cas == pointer
+        with pytest.raises(LookupError):
+            _run(fileops.retrieve_manifest(node))
+        node.dht_cache._store.clear()
+
+        async def _republish():
+            await asyncio.wrap_future(
+                    node.async_runtime.submit(node._republish_owned_values()))
+            return await fileops.retrieve_manifest(node)
+        assert _run(_republish())["root"] == root
+    finally:
+        node.stop()
+
+    # a damaged file is ignored rather than published or fatal
+    with open(saved, "w") as f:
+        f.write("junk")
+    node = start_test_node()
+    try:
+        assert node.config.manifest_cas is None
+    finally:
+        node.stop()
+
+
 def test_manifest_db_tolerates_concurrent_thread_access(flud_node):
     """Regression: GETM stores a whole tree level in parallel, each via
     asyncio.to_thread on the shared sqlite connection -- which raised

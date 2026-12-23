@@ -64,7 +64,7 @@ from flud.identity import PeerKey
 from flud.protocol import FileOpMetrics
 from flud.protocol.FileOpMetrics import stage as _stage
 from flud.protocol.Publisher import (make_root_pointer, next_seq, publisher,
-        is_root_pointer, verify_root_pointer)
+        is_root_pointer, save_root_pointer, verify_root_pointer)
 
 logger = logging.getLogger("flud.filestore")
 
@@ -1125,6 +1125,7 @@ async def publish_manifest(node):
     with _stage("publish_root"):
         await node.client.k_store(int(config.nodeID, 16), pointer)
     config.manifest_cas = pointer
+    save_root_pointer(config.metadir, pointer)
     return {"fmt": 3, "root": root_hash, "published_nodes": len(fresh)}
 
 
@@ -1210,6 +1211,7 @@ async def retrieve_manifest(node):
     await config.setManifestRoot(root_hash)
     # keep the root pointer republished, as if we had published it
     config.manifest_cas = pointer
+    save_root_pointer(config.metadir, pointer)
     st.published_nodes.mark(list(seen))
     node.check_holders_soon()
     return {"fmt": 3, "root": root_hash, "nodes_recovered": fetched}

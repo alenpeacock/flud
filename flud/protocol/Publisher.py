@@ -255,6 +255,33 @@ def check_value_update(key_int, new_value, old_encoded):
     return None
 
 
+def save_root_pointer(metadir, pointer):
+    """Keeps the last published root pointer, so that it is still
+    republished after a restart."""
+    path = os.path.join(metadir, "root.pointer")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(fencode(pointer))
+    os.replace(tmp, path)
+
+
+def load_root_pointer(metadir, key_int):
+    """The saved root pointer, or None if there isn't a valid one for this
+    node ID."""
+    try:
+        with open(os.path.join(metadir, "root.pointer")) as f:
+            pointer = fdecode(f.read())
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        logger.warning("ignoring unreadable root pointer: %s", exc)
+        return None
+    if not is_root_pointer(pointer) or not verify_root_pointer(key_int, pointer):
+        logger.warning("ignoring invalid saved root pointer")
+        return None
+    return pointer
+
+
 def next_seq(metadir):
     """Monotonic sequence numbers for this node's root pointer."""
     path = os.path.join(metadir, "root.seq")

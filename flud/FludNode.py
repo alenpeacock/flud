@@ -20,6 +20,7 @@ from flud.fencode import fencode, fdecode
 from flud.protocol.AsyncLocal import AsyncLocalServer
 from flud.protocol.FludClient import FludClient
 from flud.protocol.NetSim import NetSim
+from flud.protocol.Publisher import load_root_pointer
 from flud.protocol.rpc import PeerPool, RpcServer
 from flud.protocol.RpcHandlers import DHT_METHODS, NodeRpcHandlers
 from flud.protocol.ClientDHTPrimitives import _TTLCache, _default_cache_ttl_seconds
@@ -47,6 +48,8 @@ class FludNode(object):
         self.config = FludConfig()
         self.logger.removeHandler(self.screenhandler)
         self.config.load(serverport=port)
+        self.config.manifest_cas = load_root_pointer(self.config.metadir,
+                int(self.config.nodeID, 16))
         self.client = FludClient(self)
         self.async_runtime = AsyncRuntime()
         self.async_runtime.start()

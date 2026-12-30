@@ -14,6 +14,7 @@ VERIFY or metadata attach).  Incoming bodies are hashed while streaming to
 a temp file in storedir and renamed into place: one write, no re-read.
 """
 
+import asyncio
 import hashlib
 import os
 import sqlite3
@@ -50,6 +51,14 @@ class NotCAS(ValueError):
 
 class QuotaExceeded(ValueError):
     pass
+
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def check_key(key):
@@ -138,23 +147,12 @@ class BlockStore:
                         staged += len(chunk)
                     h.update(chunk)
                     f.write(chunk)
-                if fsync:
-                    f.flush()
-                    os.fsync(f.fileno())
             if fencode(int(h.hexdigest(), 16)) != key:
                 raise NotCAS("content hash %s does not match key %s"
                         % (fencode(int(h.hexdigest(), 16)), key))
-            with self._lock:
-                created = not os.path.exists(dest)
-                self._check_quota(key, owner, staged, metakey, meta)
-                os.replace(tmp, dest)
-                if fsync:
-                    fd = os.open(self.dir, os.O_RDONLY)
-                    try:
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                self._add_owner(key, owner, metakey, meta)
+            # fsyncs and the index commit block, so they run off the event loop
+            created = await asyncio.to_thread(self._commit_block, key, tmp, dest,
+                    owner, staged, metakey, meta, fsync)
         except BaseException:
             try:
                 os.remove(tmp)
@@ -169,6 +167,21 @@ class BlockStore:
                         self._staged[owner] = remaining
                     else:
                         del self._staged[owner]
+        return created
+
+    def _commit_block(self, key, tmp, dest, owner, size, metakey, meta, fsync):
+        """Makes a verified temp file the stored block: durable on disk
+        before its ownership is recorded."""
+        if fsync:
+            with open(tmp, "rb+") as f:
+                os.fsync(f.fileno())
+        with self._lock:
+            created = not os.path.exists(dest)
+            self._check_quota(key, owner, size, metakey, meta)
+            os.replace(tmp, dest)
+            if fsync:
+                _fsync_dir(self.dir)
+            self._add_owner(key, owner, metakey, meta)
         return created
 
     def _check_quota(self, key, owner, size, metakey, meta):
@@ -189,12 +202,15 @@ class BlockStore:
             self._add_owner(key, owner, metakey, meta)
 
     def _add_owner(self, key, owner, metakey, meta):
-        self._db.execute("INSERT OR IGNORE INTO block_sizes VALUES (?,?)",
-                         (key, self.size(key)))
-        self._db.execute(
-                "INSERT INTO owners(block, owner, metakey, meta) VALUES (?,?,?,?) "
-                "ON CONFLICT(block, owner, metakey) DO UPDATE SET meta=excluded.meta",
-                (key, owner, "" if metakey is None else str(metakey), meta))
+        # one transaction: one WAL sync instead of two, and atomic
+        with self._db:
+            self._db.execute("BEGIN")
+            self._db.execute("INSERT OR IGNORE INTO block_sizes VALUES (?,?)",
+                             (key, self.size(key)))
+            self._db.execute(
+                    "INSERT INTO owners(block, owner, metakey, meta) VALUES (?,?,?,?) "
+                    "ON CONFLICT(block, owner, metakey) DO UPDATE SET meta=excluded.meta",
+                    (key, owner, "" if metakey is None else str(metakey), meta))
 
     # -- reads -----------------------------------------------------------------
     def metas(self, key, owner, metakey=None):
@@ -215,13 +231,16 @@ class BlockStore:
                     "SELECT DISTINCT owner FROM owners WHERE block=?", (key,)).fetchall()
         return [r[0] for r in rows]
 
-    def hash_range(self, key, offset, length):
+    def hash_range(self, key, offset, length, nonce=b""):
+        """SHA-256 of nonce + the block's bytes [offset, offset+length).  A
+        fresh nonce makes the answer impossible to precompute: only a node
+        holding those bytes can produce it."""
         size = self.size(key)
         if length > 64 * 1024 * 1024:
             raise BadKey("verification range exceeds the block size limit")
         if offset < 0 or length < 0 or offset > size or offset + length > size:
             raise BadKey("bad offset/length for %s" % key)
-        digest = hashlib.sha256()
+        digest = hashlib.sha256(nonce)
         with open(self.path(key), "rb") as f:
             f.seek(offset)
             while length:
@@ -284,6 +303,7 @@ class ValueStore:
         self.peer_write_limit = int(os.environ.get("FLUD_DHT_PEER_WRITE_LIMIT", 256 * 1024**2))
         self._written = {}
         self._write_hour = int(time.monotonic() // 3600)
+        self._lock = threading.Lock()
         with os.scandir(kstoredir) as entries:
             self._size = sum(entry.stat().st_size for entry in entries
                              if entry.is_file() and BlockStore.valid_key(entry.name))
@@ -291,40 +311,65 @@ class ValueStore:
     def _path(self, key_int):
         return os.path.join(self.dir, fencode(key_int))
 
-    def put(self, key_int, val_encoded, owner):
-        data = val_encoded.encode("utf-8")
-        path = self._path(key_int)
-        try:
-            previous_size = os.path.getsize(path)
-        except FileNotFoundError:
-            previous_size = 0
-        growth = len(data) - previous_size
-        hour = int(time.monotonic() // 3600)
-        if hour != self._write_hour:
-            self._written.clear()
-            self._write_hour = hour
-        used = self._written.get(owner, 0)
-        if self._size + growth > self.disk_limit or used + len(data) > self.peer_write_limit:
-            raise QuotaExceeded("DHT storage budget exceeded")
-        tmp = path + ".tmp-" + os.urandom(4).hex()
-        try:
-            with open(tmp, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-            self._size += growth
-            self._written[owner] = used + len(data)
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+    def put(self, key_int, val_encoded, owner, check=None):
+        """Stores one value durably; raises QuotaExceeded, or ValueError
+        with the reason `check` refused it."""
+        reason = self.put_many([(key_int, val_encoded)], owner, check)[0]
+        if reason is not None:
+            raise (QuotaExceeded if reason.startswith("DHT storage") else ValueError)(reason)
 
-    def sync(self):
-        fd = os.open(self.dir, os.O_RDONLY)
+    def put_many(self, items, owner, check=None):
+        """Durably stores [(key_int, val_encoded)], blocking (call it off the
+        event loop).  Each value's data is fsynced before it replaces the
+        current one; `check(key_int, old_bytes)` is re-run against the
+        current value under the store's lock (so concurrent writers can't
+        roll back a signed root pointer), and the directory is fsynced once
+        for the whole batch before this returns.  Returns one refusal reason
+        (or None for success) per item."""
+        staged = []
+        reasons = [None] * len(items)
         try:
-            os.fsync(fd)
+            for i, (key_int, val_encoded) in enumerate(items):
+                data = val_encoded.encode("utf-8")
+                path = self._path(key_int)
+                tmp = path + ".tmp-" + os.urandom(4).hex()
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                staged.append((i, key_int, path, tmp, len(data)))
+            committed = False
+            with self._lock:
+                hour = int(time.monotonic() // 3600)
+                if hour != self._write_hour:
+                    self._written.clear()
+                    self._write_hour = hour
+                for i, key_int, path, tmp, length in staged:
+                    if check is not None:
+                        reasons[i] = check(key_int, self.get(key_int))
+                        if reasons[i]:
+                            continue
+                    try:
+                        previous_size = os.path.getsize(path)
+                    except FileNotFoundError:
+                        previous_size = 0
+                    growth = length - previous_size
+                    used = self._written.get(owner, 0)
+                    if (self._size + growth > self.disk_limit
+                            or used + length > self.peer_write_limit):
+                        reasons[i] = "DHT storage budget exceeded"
+                        continue
+                    os.replace(tmp, path)
+                    self._size += growth
+                    self._written[owner] = used + length
+                    committed = True
+            if committed:
+                _fsync_dir(self.dir)
         finally:
-            os.close(fd)
+            for _i, _key, _path, tmp, _length in staged:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+        return reasons
 
     def get(self, key_int):
         path = self._path(key_int)

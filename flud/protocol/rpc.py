@@ -605,12 +605,15 @@ class PeerPool:
         return (host, int(port))
 
     async def get(self, host, port, expected_key=None):
+        key = self._key(host, port)
+        conn = self._conns.get(key)
+        if expected_key is None and conn is not None and not conn.closed:
+            # an open connection was pinned when it was dialed
+            return conn
         if expected_key is None and self._known_key is not None:
             expected_key = self._known_key(host, port)
         if expected_key is None and self._require_pin:
             raise PeerKeyMismatch("no trusted peer key for %s:%s" % (host, port))
-        key = self._key(host, port)
-        conn = self._conns.get(key)
         if conn is not None and not conn.closed:
             if expected_key is not None and PeerKey.from_wire(expected_key) != conn.peer_key:
                 raise PeerKeyMismatch("peer at %s:%s now has key %s"

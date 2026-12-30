@@ -77,6 +77,8 @@ class Publisher:
         self._task = None
         self.failed = {}         # key -> last error (after MAX_ATTEMPTS)
         self.published = 0
+        # called with [(key, val)] confirmed at the metadata write quorum
+        self.confirm_listeners = []
 
     def _ensure(self):
         # must run on the node's runtime loop (file ops and PUTM are always
@@ -217,15 +219,22 @@ class Publisher:
 
         await asyncio.gather(*(_send(addr, keys) for addr, keys in by_node.items()))
         cache = _node_dht_cache(node)
+        confirmed = []
         for key, targets in targets_of.items():
             val, attempts = batch[key]
             if len(acks[key]) >= _write_quorum(len(targets)):
                 self.published += 1
                 self.failed.pop(key, None)
                 cache.set(key, fencode(val))
+                confirmed.append((key, val))
             else:
                 self._retry(key, val, attempts,
                         "quorum not reached (%d/%d)" % (len(acks[key]), len(targets)))
+        for listener in self.confirm_listeners:
+            try:
+                await listener(confirmed)
+            except Exception:
+                logger.exception("publication listener failed")
 
 
 def publisher(node):

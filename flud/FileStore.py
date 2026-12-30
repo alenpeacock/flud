@@ -112,6 +112,76 @@ def _vault_key(config):
     return hashlib.sha256(b"flud-vault-v1|" + config.identity.secret_seed()).digest()
 
 
+def _publish_fresh_s():
+    """How recently a value must have reached the metadata quorum for PUTM
+    to count on it without publishing it again: by default the republish
+    interval, so a snapshot never leans on a confirmation older than what
+    the background republish cycle itself guarantees."""
+    return _env_int("FLUD_PUBLISH_FRESH_S",
+                    _env_int("FLUD_DHT_REPUBLISH_INTERVAL_S", 6 * 3600))
+
+
+def _value_digest(value):
+    return hashlib.sha256(fencode(value).encode("utf-8")).hexdigest()
+
+
+class PublishLedger:
+    """When each DHT value this node publishes last reached the metadata
+    write quorum, and a digest of what was published.  Lets PUTM publish
+    only what is new or no longer recently confirmed; the background
+    republish cycle still publishes everything."""
+
+    def __init__(self, metadir):
+        self._db = sqlite3.connect(os.path.join(metadir, "segments.db"),
+                check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("CREATE TABLE IF NOT EXISTS publish_ledger ("
+                "key TEXT PRIMARY KEY, digest TEXT NOT NULL, at REAL NOT NULL)")
+        self._db.execute("DROP TABLE IF EXISTS published_nodes")
+        self._lock = threading.Lock()
+
+    def confirm(self, entries, now=None):
+        """entries: [(key_int, digest)] that just reached quorum."""
+        now = time.time() if now is None else now
+        with self._lock, self._db:
+            self._db.execute("BEGIN")
+            self._db.executemany("INSERT INTO publish_ledger VALUES (?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET digest=excluded.digest, "
+                    "at=excluded.at", [("%x" % k, d, now) for k, d in entries])
+
+    def fresh(self, keys, within, now=None):
+        """{key_int: digest} of those keys confirmed within the last
+        `within` seconds."""
+        now = time.time() if now is None else now
+        keys = ["%x" % k for k in keys]
+        found = {}
+        with self._lock:
+            for i in range(0, len(keys), 500):
+                part = keys[i:i + 500]
+                for key, digest in self._db.execute(
+                        "SELECT key, digest FROM publish_ledger WHERE at >= ? AND "
+                        "key IN (%s)" % ",".join("?" * len(part)),
+                        [now - within] + part):
+                    found[int(key, 16)] = digest
+        return found
+
+    def forget(self, keys):
+        """Drops keys found missing, so the next PUTM publishes them."""
+        with self._lock, self._db:
+            self._db.execute("BEGIN")
+            self._db.executemany("DELETE FROM publish_ledger WHERE key=?",
+                    [("%x" % k,) for k in keys])
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+
+class SnapshotIncomplete(RuntimeError, LookupError):
+    """A manifest snapshot can't be committed: some of what it references
+    could not be loaded or published."""
+
+
 class RecoveryQueue:
     """File records still to be re-indexed after a disaster recovery (see
     index_record and HolderMonitor.py).  Persistent, so an interrupted
@@ -346,6 +416,13 @@ class FileStoreState:
         self.secret = codec.convergence_secret(config.groupIDr)
         self.index = SegmentIndex(config.metadir)
         self.publication_lock = asyncio.Lock()
+        self.ledger = PublishLedger(config.metadir)
+
+        async def _confirmed(entries):
+            if entries:
+                await asyncio.to_thread(self.ledger.confirm,
+                        [(key, _value_digest(val)) for key, val in entries])
+        publisher(node).confirm_listeners.append(_confirmed)
         self.recovery = RecoveryQueue(config.metadir)
         self.inflight_segments = {}   # si -> Future(descriptor)
         self.repairing = set()        # si being repaired
@@ -451,7 +528,9 @@ async def store_segment(node, st, plaintext):
         seg_key = await asyncio.to_thread(codec.segment_key, st.secret, plaintext)
     si = codec.storage_index(seg_key)
     known = st.index.get(si)
-    if known is not None and await _placement_healthy(node, known):
+    if known is not None:
+        known = await _verified_placement(node, st, known, plaintext)
+    if known is not None:
         FileOpMetrics.incr("segments_deduped")
         known["key"] = seg_key
         return known
@@ -485,20 +564,63 @@ def _minimum_holders():
                           1 if os.environ.get("FLUD_TEST_MODE") == "1" else 2))
 
 
-async def _placement_healthy(node, desc):
+async def _verified_placement(node, st, desc, plaintext):
+    """An already-stored segment, checked before a new file reuses it.
+
+    Encoding is deterministic, so the segment is re-encoded from the
+    plaintext at hand, and every holder is challenged for SHA-256(fresh
+    nonce + its whole share) -- which it can't produce without holding
+    every byte of the share -- at a fraction of the bandwidth of fetching
+    it (the holder still reads the share from its disk).
+    Shares that fail (missing, corrupt, or holder unreachable) are
+    replaced from the regenerated copies.  Returns the descriptor to use,
+    or None if the segment must be stored afresh."""
+    from flud.protocol.ClientPrimitives import send_verify
     holders = {share[2] for share in desc["shares"]}
-    if len(desc["shares"]) != desc["n"] or len(holders) < _minimum_holders():
-        return False
+    k, n = desc["k"], desc["n"]
+    if (len(desc["shares"]) != n or len(holders) < _minimum_holders()
+            or desc["si"] in st.repairing):
+        return None
+    with _stage("encode"):
+        _key, _si, shares, keys = await asyncio.to_thread(
+                codec.encode_segment, st.secret, plaintext, k, n)
+    if any(keys[sh[0]] != sh[1] for sh in desc["shares"]):
+        return None
 
-    async def _available(share):
+    async def _challenge(share):
+        shnum, key, nid = share
+        data = shares[shnum]
+        nonce = os.urandom(16)
+        expected = hashlib.sha256(nonce + data).hexdigest()
         try:
-            entry = await resolve_node(node, share[2])
-            data = await _get_share(node, entry, share[1])
-            return codec.verify_share(data, share[1])
+            entry = await resolve_node(node, nid)
+            digest = await send_verify(PeerKey.from_wire(entry[3]), node,
+                    entry[0], entry[1], key, 0, len(data), nonce=nonce)
+            return share, digest == expected
         except Exception:
-            return False
+            return share, False
 
-    return all(await asyncio.gather(*map(_available, desc["shares"])))
+    with _stage("dedup_verify"):
+        results = await asyncio.gather(*map(_challenge, desc["shares"]))
+    FileOpMetrics.incr("shares_challenged", len(results))
+    good = [sh for sh, ok in results if ok]
+    bad = [sh for sh, ok in results if not ok]
+    if not bad:
+        return desc
+    FileOpMetrics.incr("dedup_shares_replaced", len(bad))
+    st.repairing.add(desc["si"])
+    try:
+        placed = await _place_shares(node, desc, good, {sh[2] for sh in bad},
+                [(sh[0], shares[sh[0]]) for sh in bad])
+        if len(placed) < len(bad):
+            return None
+        new_desc = dict(desc, shares=sorted(good + placed))
+        st.index.put(new_desc)
+    finally:
+        st.repairing.discard(desc["si"])
+    logger.info("segment %s: replaced %d unverifiable shares before reuse",
+            desc["si"][:12], len(bad))
+    return new_desc
 
 
 async def _store_segment_new(node, st, plaintext, seg_key, si):
@@ -1109,26 +1231,26 @@ def _manifest_chunk_key(st, node_hash, index):
     return manifest_node_key(st, "%s/%d" % (node_hash, index))
 
 
-def _enqueue_manifest_node(pub, st, node_hash, tree_node):
+def _manifest_node_values(st, node_hash, tree_node):
+    """[(key, value)] a manifest tree node is published as (one value, or a
+    header plus chunks for a large directory).  The first key is the
+    node's own."""
     raw = fencode(tree_node).encode("utf-8")
     count = -(-len(raw) // _MANIFEST_CHUNK_BYTES)
     if count > _MAX_MANIFEST_CHUNKS:
         raise ValueError("manifest directory exceeds the maximum supported size")
     key = manifest_node_key(st, node_hash)
     if count == 1:
-        pub.enqueue(key, {"v": FORMAT_VERSION,
-                    "n": st.seal({"h": node_hash, "node": raw})})
-        return {key}
-    keys = {key}
+        return [(key, lambda: {"v": FORMAT_VERSION,
+                               "n": st.seal({"h": node_hash, "node": raw})})]
+    values = [(key, lambda: {"v": FORMAT_VERSION,
+                             "n": st.seal({"h": node_hash, "chunks": count})})]
     for index in range(count):
-        chunk_key = _manifest_chunk_key(st, node_hash, index)
         chunk = raw[index * _MANIFEST_CHUNK_BYTES:(index + 1) * _MANIFEST_CHUNK_BYTES]
-        pub.enqueue(chunk_key, {"v": FORMAT_VERSION,
-                    "n": st.seal({"h": node_hash, "i": index, "data": chunk})})
-        keys.add(chunk_key)
-    pub.enqueue(key, {"v": FORMAT_VERSION,
-                "n": st.seal({"h": node_hash, "chunks": count})})
-    return keys
+        values.append((_manifest_chunk_key(st, node_hash, index),
+                lambda index=index, chunk=chunk: {"v": FORMAT_VERSION,
+                    "n": st.seal({"h": node_hash, "i": index, "data": chunk})}))
+    return values
 
 
 async def _read_manifest_node(node, st, node_hash):
@@ -1159,39 +1281,91 @@ async def _read_manifest_node(node, st, node_hash):
     return fdecode(b"".join(parts))
 
 
-async def enqueue_snapshot(node, st, root_hash):
-    """Rebuild publication work from the persistent manifest and record cache."""
+async def enqueue_snapshot(node, st, root_hash, fresh_within=None):
+    """Queues a manifest snapshot -- its tree nodes and the file records
+    they reference -- for publication, from the persistent manifest and
+    record cache.
+
+    With fresh_within (seconds), values the ledger shows reached the
+    metadata quorum that recently (records: with the same content) are
+    not published again.  A record that can't be loaded or doesn't match
+    its key is skipped and reported rather than stopping the rest.
+
+    Returns (tree node count, keys queued, {key: error} for skipped
+    records)."""
     nodes = await node.config.walkManifestReachable(root_hash)
     pub = publisher(node)
-    records = {ref[0] for _, tree_node in nodes
-               for ref in tree_node.get("children", {}).values()
-               if isinstance(ref, tuple) and len(ref) == 2}
-    for key in records:
-        value, _ = await _load_record_value(node, key)
-        _open_record(st, key, value)
-        value, changed = await refresh_record_value(node, st, value)
-        if changed:
-            await asyncio.to_thread(_write_file,
-                    os.path.join(node.config.metadir, fencode(key)),
-                    fencode(value).encode("utf-8"))
+    record_keys = {ref[0] for _, tree_node in nodes
+                   for ref in tree_node.get("children", {}).values()
+                   if isinstance(ref, tuple) and len(ref) == 2}
+    tree_values = [_manifest_node_values(st, h, tree_node) for h, tree_node in nodes]
+    fresh = {}
+    if fresh_within is not None:
+        fresh = await asyncio.to_thread(st.ledger.fresh,
+                list(record_keys) + [k for vals in tree_values for k, _ in vals],
+                fresh_within)
+    queued = set()
+    problems = {}
+    for key in record_keys:
+        if key in fresh:
+            cached = await asyncio.to_thread(_read_cached_record, node.config, key)
+            if cached is not None and hashlib.sha256(cached).hexdigest() == fresh[key]:
+                continue
+        try:
+            value, _ = await _load_record_value(node, key)
+            _open_record(st, key, value)
+            value, changed = await refresh_record_value(node, st, value)
+            if changed:
+                await asyncio.to_thread(_write_file,
+                        os.path.join(node.config.metadir, fencode(key)),
+                        fencode(value).encode("utf-8"))
+        except Exception as exc:
+            problems[key] = exc
+            continue
         pub.enqueue(key, value)
-    for h, tree_node in nodes:
-        records.update(_enqueue_manifest_node(pub, st, h, tree_node))
-    return len(nodes), records
+        queued.add(key)
+    for values in tree_values:
+        # tree nodes are content addressed: a fresh key is the same content
+        if all(key in fresh for key, _ in values):
+            continue
+        for key, make in values:
+            pub.enqueue(key, make())
+            queued.add(key)
+    if problems:
+        await asyncio.to_thread(st.ledger.forget, list(problems))
+        FileOpMetrics.incr("snapshot_records_unloadable", len(problems))
+        logger.warning("snapshot %s: %d file records could not be loaded "
+                "(first: %s: %s)", root_hash[:12], len(problems),
+                fencode(next(iter(problems)))[:16], next(iter(problems.values())))
+    return len(nodes), queued, problems
+
+
+def _read_cached_record(config, key):
+    try:
+        with open(os.path.join(config.metadir, fencode(key)), "rb") as f:
+            return f.read()
+    except OSError:
+        return None
 
 
 async def publish_manifest(node):
-    """Publish the complete snapshot before advancing the signed root."""
+    """PUTM: publishes the current manifest snapshot and then advances the
+    signed root pointer to it.  Every value the snapshot needs has either
+    just reached the metadata quorum or did so within the freshness window
+    (see _publish_fresh_s); otherwise the root is not advanced."""
     st = state(node)
     config = node.config
     async with st.publication_lock:
         root_hash = await config.snapshotManifestRoot()
         if root_hash is None:
             return None
-        count, keys = await enqueue_snapshot(node, st, root_hash)
+        count, keys, problems = await enqueue_snapshot(node, st, root_hash,
+                fresh_within=_publish_fresh_s())
         failed = await publisher(node).flush(keys)
-        if failed:
-            raise RuntimeError("%d snapshot values could not be published" % len(failed))
+        if problems or failed:
+            raise SnapshotIncomplete("manifest not committed: %d file records could not "
+                    "be loaded, %d snapshot values could not be published"
+                    % (len(problems), len(failed)))
         previous = getattr(config, "manifest_cas", None)
         pointer = make_root_pointer(config.identity,
                 next_seq(config.metadir, floor=previous["seq"] if previous else 0),
@@ -1199,7 +1373,8 @@ async def publish_manifest(node):
         await publish_root_pointer(node, pointer)
         save_root_pointer(config.metadir, pointer)
         config.manifest_cas = pointer
-        return {"fmt": 3, "root": root_hash, "published_nodes": count}
+        return {"fmt": 3, "root": root_hash, "published_nodes": count,
+                "published_values": len(keys)}
 
 
 async def publish_root_pointer(node, pointer):
@@ -1223,7 +1398,8 @@ async def _fetch_root_pointer(node):
     async def _ask(t):
         try:
             return await asyncio.wait_for(
-                    send_k_find_value(node, t[0], t[1], key), 15)
+                    send_k_find_value(node, t[0], t[1], key,
+                        expected_key=t[3] if len(t) > 3 else None), 15)
         except Exception:
             return None
 
@@ -1311,6 +1487,37 @@ def repair_floor(k, n):
     return k + (n - k + 1) // 2
 
 
+async def _place_shares(node, desc, good, failed, items):
+    """Stores regenerated shares [(shnum, data)] of a segment.  Prefers
+    nodes holding nothing of this segment; on a small network falls back to
+    nodes holding its good shares, and only then to `failed` ones (a node
+    that lost a share is suspect).  Returns [[shnum, key, nid]] placed."""
+    holders = {sh[2] for sh in good}
+    failed = set(failed) - holders
+    # ask for enough that holders and failed nodes can't crowd out the rest
+    candidates = candidate_nodes(node.config, 2 * desc["n"] + len(failed))
+    ids = lambda nd: "%064x" % int(nd[2])
+    fresh = ([nd for nd in candidates if ids(nd) not in holders | failed]
+             or [nd for nd in candidates if ids(nd) not in failed]
+             or candidates)
+    placed = []
+    if not fresh:
+        return placed
+    used = set()
+    for i, (shnum, data) in enumerate(items):
+        key = codec.share_key(data)
+        rotated = fresh[i % len(fresh):] + fresh[:i % len(fresh)]
+        for entry in sorted(rotated, key=lambda nd: ids(nd) in used):
+            try:
+                await _put_share(node, entry, key, data)
+                placed.append([shnum, key, ids(entry)])
+                used.add(ids(entry))
+                break
+            except Exception:
+                continue
+    return placed
+
+
 async def repair_segment(node, desc):
     """Audits one segment's shares and regenerates any that are missing,
     corrupt, or on a node that is gone onto other nodes.  No keys needed: k
@@ -1390,30 +1597,9 @@ async def _repair_segment(node, st, desc):
     # prefer nodes holding nothing of this segment; on a small network fall
     # back to nodes that passed the audit, and only then to the ones that
     # just failed it (a node that lost a share is suspect)
-    holders = {sh[2] for sh in good}
-    failed = ({sh[2] for sh, status in results if status != "ok"} | gone) - holders
-    # ask for enough that holders and failed nodes can't crowd out the rest
-    candidates = candidate_nodes(config, 2 * n + len(failed))
-    ids = lambda nd: "%064x" % int(nd[2])
-    fresh = ([nd for nd in candidates if ids(nd) not in holders | failed]
-             or [nd for nd in candidates if ids(nd) not in failed]
-             or candidates)
-    if not fresh:
-        return len(missing), 0
-    placed = []
-    used = set()
-    for i, shnum in enumerate(missing):
-        data = regenerated[shnum]
-        key = codec.share_key(data)
-        rotated = fresh[i % len(fresh):] + fresh[:i % len(fresh)]
-        for entry in sorted(rotated, key=lambda nd: ids(nd) in used):
-            try:
-                await _put_share(node, entry, key, data)
-                placed.append([shnum, key, ids(entry)])
-                used.add(ids(entry))
-                break
-            except Exception:
-                continue
+    failed = {sh[2] for sh, status in results if status != "ok"} | gone
+    placed = await _place_shares(node, desc, good, failed,
+            [(shnum, regenerated[shnum]) for shnum in missing])
     if placed:
         # shares still waited for, or not placed anywhere this time, keep
         # their old location

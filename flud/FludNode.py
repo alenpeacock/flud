@@ -73,8 +73,19 @@ class FludNode(object):
         self.dht_cache = _TTLCache(_default_cache_ttl_seconds())
 
     def _known_peer_key(self, host, port):
-        return next((entry[3] for entry in self.config.routing.knownNodes()
-                     if entry[0] == host and int(entry[1]) == int(port)), None)
+        """The key a peer at host:port is known by (routing table or address
+        book), used to pin connections that weren't given a key.  Only
+        consulted when dialing a new connection."""
+        port = int(port)
+        for entry in self.config.routing.knownNodes():
+            if entry[0] == host and int(entry[1]) == port:
+                return entry[3]
+        book = getattr(self, "address_book", None)
+        if book is not None:
+            for entry in list(book.entries.values()):
+                if entry[0] == host and entry[1] == port:
+                    return entry[2]
+        return None
 
     def _initLogger(self):
         logger = logging.getLogger('flud')
@@ -132,11 +143,20 @@ class FludNode(object):
                 root_hash = st.unseal(pointer["root"])["root"]
             if root_hash is None:
                 return
-            _, keys = await FileStore.enqueue_snapshot(self, st, root_hash)
+            # everything is republished, even what PUTM would consider
+            # fresh; records that can't be loaded are skipped (and logged)
+            # so they can't hold the rest of the snapshot hostage
+            _, keys, problems = await FileStore.enqueue_snapshot(self, st, root_hash)
             failed = await publisher(self).flush(keys)
             if failed:
                 self.logger.warning("republish: %d values failed", len(failed))
-                return
+            if problems:
+                self.logger.error("republish: %d file records of the committed "
+                        "manifest could not be loaded; those files may not be "
+                        "recoverable", len(problems))
+            # the committed root stays published regardless: letting it
+            # lapse would make the whole backup unrecoverable, not just
+            # the part whose values failed
             if pointer is not None:
                 await FileStore.publish_root_pointer(self, pointer)
 

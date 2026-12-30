@@ -267,7 +267,8 @@ def test_k_find_node_converges_without_visiting_whole_network(monkeypatch):
 
     queried = []
 
-    async def fake_send(node, host, port, k, command_name="nodes", metrics=None):
+    async def fake_send(node, host, port, k, command_name="nodes", metrics=None,
+            expected_key=None):
         nid = by_port[port]
         queried.append(nid)
         return {"id": "%064x" % nid, "k": find(nid, k)}
@@ -287,3 +288,33 @@ def test_k_find_node_converges_without_visiting_whole_network(monkeypatch):
     # efficiency: O(k log N)-ish queries, not O(N)
     assert len(queried) < 40, len(queried)  # old unbounded walk: ~66
     assert len(set(queried)) == len(queried), "no node queried twice"
+
+
+def test_lookups_pin_each_contact_to_its_advertised_key(monkeypatch):
+    """Without test mode, connections must be pinned; a lookup contact that
+    isn't in the routing table is only reachable via the key it was
+    advertised with, so the lookup must pass that key along."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import flud.protocol.ClientDHTPrimitives as prim
+
+    ids, _tables, find = _fake_network(120)
+    keyed = lambda nid, k: [c[:3] + ("pub-%x" % c[2],) for c in find(nid, k)]
+    by_port = {o % 60000 + 1: o for o in ids}
+    me = ids[0]
+    dialed = []
+
+    async def fake_send(node, host, port, k, command_name="nodes", metrics=None,
+            expected_key=None):
+        nid = by_port[port]
+        dialed.append((nid, expected_key))
+        return {"id": "%064x" % nid, "k": keyed(nid, k)}
+
+    monkeypatch.setattr(prim, "send_k_find_node", fake_send)
+    node = SimpleNamespace(config=SimpleNamespace(
+            nodeID="%064x" % me, port=1, reputations={},
+            routing=SimpleNamespace(findNode=lambda k: keyed(me, k))))
+    asyncio.run(prim._k_find_node_impl(node, ids[-1] ^ 0x5A5A5A))
+    assert dialed
+    assert all(key == "pub-%x" % nid for nid, key in dialed)

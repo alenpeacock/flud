@@ -536,3 +536,67 @@ def test_root_sequence_advances_after_clock_rollback(tmp_path, monkeypatch):
     assert issued == 2_000_001
     monkeypatch.setattr(Publisher.time, "time", lambda: 10.0)
     assert Publisher.next_seq(str(tmp_path)) == issued + 1
+
+
+def test_putm_publishes_only_values_not_recently_confirmed(flud_node, tmp_path, monkeypatch):
+    from flud import FileStore
+
+    node = flud_node
+
+    async def scenario():
+        for name in ("a", "b"):
+            source = tmp_path / name
+            source.write_bytes(name.encode() * 10)
+            await fileops.store_file(node, str(source))
+        first = await FileStore.publish_manifest(node)
+        assert first["published_values"] > 0
+        # nothing changed and everything was confirmed just now
+        again = await FileStore.publish_manifest(node)
+        assert again["published_values"] == 0
+        assert again["root"] == first["root"]
+        # one new file: its record plus the tree nodes on its path
+        source = tmp_path / "c"
+        source.write_bytes(b"c" * 10)
+        await fileops.store_file(node, str(source))
+        assert 0 < (await FileStore.publish_manifest(node))["published_values"] \
+            < first["published_values"] + 2
+        # confirmations older than the freshness window don't count
+        monkeypatch.setenv("FLUD_PUBLISH_FRESH_S", "0")
+        assert (await FileStore.publish_manifest(node))["published_values"] \
+            >= first["published_values"]
+
+    async def on_runtime():
+        await asyncio.wrap_future(node.async_runtime.submit(scenario()))
+
+    _run(on_runtime())
+
+
+def test_republish_continues_past_unloadable_record(flud_node, tmp_path):
+    from flud import FileStore
+
+    node = flud_node
+
+    async def scenario():
+        keys = []
+        for name in ("keep", "lose"):
+            source = tmp_path / name
+            source.write_bytes(name.encode() * 10)
+            keys.append((await fileops.store_file(node, str(source)))[0])
+        await FileStore.publish_manifest(node)
+        kept, lost = (node.rpc_handlers.values._path(fdecode(k)) for k in keys)
+        root = node.rpc_handlers.values._path(int(node.config.nodeID, 16))
+        os.unlink(kept)
+        os.unlink(lost)
+        os.unlink(root)
+        os.unlink(Path(node.config.metadir) / keys[1])
+        node.dht_cache._store.clear()
+        await node._republish_owned_values()
+        # the loadable record and the committed root are republished
+        assert os.path.isfile(kept)
+        assert os.path.isfile(root)
+        assert not os.path.isfile(lost)
+
+    async def on_runtime():
+        await asyncio.wrap_future(node.async_runtime.submit(scenario()))
+
+    _run(on_runtime())

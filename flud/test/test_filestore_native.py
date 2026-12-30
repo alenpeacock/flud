@@ -372,3 +372,42 @@ def test_rebackup_rebuilds_when_indexed_shares_are_unrecoverable(
         assert Path(path).read_bytes() == payload
 
     _run(_on_node(node, scenario()))
+
+
+def test_rebackup_replaces_only_unverifiable_shares(fresh_cluster, tmp_path, monkeypatch):
+    """A re-backup that reuses a stored segment challenges every holder for
+    a nonce-keyed hash of its whole share; a share corrupted in a single
+    byte is replaced from the locally regenerated copy instead of
+    re-uploading the whole segment."""
+    monkeypatch.setattr(FileStore, "PACK_MAX", 4096)
+    node = fresh_cluster.client
+    payload = os.urandom(8192)
+    path = _write(tmp_path / "challenge.bin", payload)
+
+    async def scenario():
+        key, _ = await FileStore.store_file(node, path)
+        st = FileStore.state(node)
+        record = await FileStore._load_record(node, st, FileStore.fdecode(key))
+        before = record["segs"][0]
+        _, bad_key, _ = before["shares"][0]
+        for holder in _share_holders(fresh_cluster, bad_key):
+            share = Path(holder.config.storedir) / bad_key
+            data = bytearray(share.read_bytes())
+            data[0] ^= 1   # bit rot at the very start of the share
+            share.write_bytes(bytes(data))
+        metrics = FileOpMetrics("test")
+        with metrics.bind():
+            await FileStore.store_file(node, path)
+        assert metrics.counters["dedup_shares_replaced"] == 1
+        assert metrics.counters["shares_challenged"] == before["n"]
+        assert metrics.counters["segments_deduped"] >= 1
+        after = st.index.get(before["si"])
+        changed = [a for a, b in zip(after["shares"], before["shares"]) if a != b]
+        assert len(changed) == 1 and changed[0][0] == before["shares"][0][0]
+        assert changed[0][1] == bad_key   # same content, new holder
+        assert changed[0][2] != before["shares"][0][2]
+        Path(path).unlink()
+        await FileStore.retrieve_file(node, key)
+        assert Path(path).read_bytes() == payload
+
+    _run(_on_node(node, scenario()))

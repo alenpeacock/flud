@@ -264,3 +264,45 @@ def test_required_peer_pin_is_checked_before_dial(tmp_path):
             await server.stop()
 
     _run(scenario())
+
+
+def test_pinned_pool_reuses_open_connection_without_lookup(tmp_path):
+    async def scenario():
+        identity, server, port = await _start_server(tmp_path, _handlers())
+        lookups = []
+
+        def known(host, p):
+            lookups.append((host, p))
+            return None
+
+        pool = rpc.PeerPool(NodeIdentity.generate(), "g1", 4242,
+                known_key=known, require_pin=True)
+        try:
+            conn = await pool.get("127.0.0.1", port, expected_key=identity.peer_key)
+            # the connection was pinned when dialed: no key needed to reuse it
+            assert await pool.get("127.0.0.1", port) is conn
+            assert lookups == []
+        finally:
+            await pool.close()
+            await server.stop()
+
+    _run(scenario())
+
+
+def test_value_store_batch_rechecks_admission_against_current_value(tmp_path):
+    from flud.protocol.BlockStore import ValueStore
+
+    store = ValueStore(str(tmp_path / "dht"))
+    seen = []
+
+    def check(key, old):
+        seen.append((key, old))
+        return "stale" if old == b"v2" else None
+
+    assert store.put_many([(1, "v1"), (2, "v2")], "peer", check) == [None, None]
+    assert store.get(1) == b"v1" and store.get(2) == b"v2"
+    # a value is re-checked against what is stored when it is committed
+    assert store.put_many([(1, "v3"), (2, "v3")], "peer", check) == [None, "stale"]
+    assert store.get(1) == b"v3" and store.get(2) == b"v2"
+    assert (2, b"v2") in seen
+    assert not [p for p in os.listdir(store.dir) if ".tmp-" in p]

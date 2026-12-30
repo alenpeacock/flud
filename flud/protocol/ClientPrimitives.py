@@ -256,17 +256,20 @@ async def _send_delete(nKu, node, host, port, filekey, metakey):
 # --------------------------------------------------------------------------
 
 async def send_verify(nKu, node, host, port, filename, offset, length,
-        meta=None):
+        meta=None, nonce=None):
     return await _run_on_node_runtime(
             node,
-            _send_verify(nKu, node, host, port, filename, offset, length, meta))
+            _send_verify(nKu, node, host, port, filename, offset, length, meta,
+                nonce))
 
 
 async def _send_verify(nKu, node, host, port, filename, offset, length,
-        meta=None):
+        meta=None, nonce=None):
     host = getCanonicalIP(host)
     filekey = os.path.basename(filename)
     args = {"key": filekey, "offset": int(offset), "length": int(length)}
+    if nonce:
+        args["nonce"] = bytes(nonce)
     if meta:
         args["metakey"] = str(meta[0])
         args["meta"] = _meta_bytes(meta[1])

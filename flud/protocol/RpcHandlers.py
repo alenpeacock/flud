@@ -129,32 +129,43 @@ class NodeRpcHandlers:
             d = {"b": d["b"], requester: d[requester]}
         return {"id": self.config.nodeID, "value": fencode(d)}
 
-    def _admit(self, key, val, owner):
-        """Stores one DHT value after the admission check (signed root
-        pointers can only be replaced by newer ones signed by the same
-        key).  Returns None on success, else the reason it was refused."""
+    def _store_values(self, items, owner):
+        """Admits and durably stores DHT values (blocking; run off the event
+        loop).  Signed root pointers can only be replaced by newer ones
+        signed by the same key.  Returns one refusal reason (or None) per
+        item."""
         from flud.protocol.Publisher import check_value_update
-        if not isinstance(val, str) or len(val) > 256 * 1024:
-            return "DHT key or value exceeds size limit"
-        try:
-            decoded = fdecode(val)
-        except Exception as exc:
-            return "bad value: %s" % exc
-        reason = check_value_update(key, decoded, self.values.get(key))
-        if reason:
-            return reason
-        try:
-            self.values.put(key, fencode(decoded), owner)
-        except QuotaExceeded as exc:
-            return str(exc)
-        return None
+        reasons = [None] * len(items)
+        accepted = []
+        for i, (key, val) in enumerate(items):
+            if not isinstance(val, str) or len(val) > 256 * 1024:
+                reasons[i] = "DHT key or value exceeds size limit"
+                continue
+            try:
+                decoded = fdecode(val)
+            except Exception as exc:
+                reasons[i] = "bad value: %s" % exc
+                continue
+            accepted.append((i, key, decoded))
+
+        # a key sent twice in one batch: its last value is the one stored
+        last = {key: (i, decoded) for i, key, decoded in accepted}
+        writes = [(key, decoded) for key, (_i, decoded) in last.items()]
+        results = self.values.put_many(
+                [(key, fencode(decoded)) for key, decoded in writes], owner,
+                check=lambda key, old: check_value_update(key, last[key][1], old))
+        outcome = {key: reason for (key, _d), reason in zip(writes, results)}
+        for i, key, _decoded in accepted:
+            reasons[i] = outcome[key]
+        return reasons
 
     async def store_value(self, conn, args, body):
         self.note_peer(conn)
-        reason = self._admit(_key_int(args["key"]), args["val"], conn.peer_key.id())
+        key = _key_int(args["key"])
+        reason, = await asyncio.to_thread(self._store_values,
+                [(key, args["val"])], conn.peer_key.id())
         if reason:
             raise rpc.RpcConflict(reason)
-        self.values.sync()
         return {}
 
     async def store_value_many(self, conn, args, body):
@@ -163,14 +174,18 @@ class NodeRpcHandlers:
         items = args.get("items") or []
         if not isinstance(items, list) or len(items) > 256:
             raise rpc.RpcBadRequest("invalid batch size")
-        ok = []
-        for item in items:
+        parsed, slots = [], []
+        ok = [False] * len(items)
+        for index, item in enumerate(items):
             try:
-                ok.append(self._admit(_key_int(item[0]), item[1], conn.peer_key.id()) is None)
+                parsed.append((_key_int(item[0]), item[1]))
+                slots.append(index)
             except Exception:
-                ok.append(False)
-        if any(ok):
-            self.values.sync()
+                continue
+        reasons = await asyncio.to_thread(self._store_values, parsed,
+                conn.peer_key.id())
+        for index, reason in zip(slots, reasons):
+            ok[index] = reason is None
         return {"ok": ok}
 
     # -- blocks ----------------------------------------------------------------
@@ -205,17 +220,20 @@ class NodeRpcHandlers:
         try:
             if not self.blocks.exists(key):
                 raise rpc.RpcNotFound("not storing %s" % key)
+            nonce = args.get("nonce") or b""
+            if not isinstance(nonce, bytes) or len(nonce) > 64:
+                raise rpc.RpcBadRequest("invalid challenge nonce")
             digest = await asyncio.to_thread(self.blocks.hash_range, key,
                     int(args.get("offset", 0)),
-                    int(args.get("length", 0)))
+                    int(args.get("length", 0)), nonce)
         except BadKey as exc:
             if not self.blocks.valid_key(key):
                 raise rpc.RpcNotFound("unknown block")
             raise rpc.RpcBadRequest(str(exc))
         if args.get("meta") is not None and args.get("metakey") is not None:
             try:
-                self.blocks.add_owner(key, conn.peer_key.id(), args["metakey"],
-                        args["meta"])
+                await asyncio.to_thread(self.blocks.add_owner, key,
+                        conn.peer_key.id(), args["metakey"], args["meta"])
             except QuotaExceeded as exc:
                 raise rpc.RpcBadRequest(str(exc))
         return {"hash": digest}
@@ -225,7 +243,8 @@ class NodeRpcHandlers:
         try:
             if not self.blocks.exists(key):
                 raise rpc.RpcNotFound("not found: %s" % key)
-            removed = self.blocks.delete(key, conn.peer_key.id(), args.get("metakey"))
+            removed = await asyncio.to_thread(self.blocks.delete, key,
+                    conn.peer_key.id(), args.get("metakey"))
         except BadKey as exc:
             raise rpc.RpcBadRequest(str(exc))
         return {"removed": removed}

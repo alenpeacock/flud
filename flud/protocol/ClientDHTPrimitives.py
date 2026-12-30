@@ -123,10 +123,12 @@ def _spawn_background(node, coro):
     return _track_background_task(node, asyncio.create_task(coro))
 
 
-async def send_k_find_node(node, host, port, key, command_name="nodes", metrics=None):
+async def send_k_find_node(node, host, port, key, command_name="nodes", metrics=None,
+        expected_key=None):
     return await maybe_await(
             node.async_runtime.submit(
-                _send_k_find_node(node, host, port, key, command_name, metrics)))
+                _send_k_find_node(node, host, port, key, command_name, metrics,
+                    expected_key)))
 
 
 def _is_timeout_error(exc):
@@ -141,10 +143,16 @@ def _operation_trace(metrics, op_type, **context):
     return metrics
 
 
-async def _dht_call(node, host, port, method, args, metrics=None):
+def _contact_key(candidate):
+    """The public key a lookup contact was advertised with, if any."""
+    return candidate[3] if len(candidate) > 3 else None
+
+
+async def _dht_call(node, host, port, method, args, metrics=None, expected_key=None):
     """Issues one DHT RPC over the node's persistent peer connection, with
     an RTT-derived timeout and the PeerStats retry policy.  Returns
-    (result, peer_key)."""
+    (result, peer_key).  `expected_key` pins the connection to the key the
+    contact was advertised with."""
     attempt = 0
     while True:
         attempt += 1
@@ -153,7 +161,7 @@ async def _dht_call(node, host, port, method, args, metrics=None):
                 metrics.record_rpc_attempt()
             timeout = dht_timeout(node, host, port)
             with RpcTimer(node, host, port):
-                conn = await node.peers.get(host, port)
+                conn = await node.peers.get(host, port, expected_key=expected_key)
                 result = await conn.call(method, args, timeout=timeout)
             return result, conn.peer_key
         except RpcConnectionError as exc:
@@ -192,39 +200,40 @@ def _nodes_response(node, host, port, result, peer_key):
     return {'id': result.get("id", peer_key.id()), 'k': nodes}
 
 
-async def _send_k_find_node(node, host, port, key, command_name="nodes", metrics=None):
+async def _send_k_find_node(node, host, port, key, command_name="nodes", metrics=None,
+        expected_key=None):
     host = getCanonicalIP(host)
     result, peer_key = await _dht_call(node, host, port, "find_node",
-            {"key": "%x" % key}, metrics)
+            {"key": "%x" % key}, metrics, expected_key)
     return _nodes_response(node, host, port, result, peer_key)
 
 
-async def send_k_find_value(node, host, port, key, metrics=None):
+async def send_k_find_value(node, host, port, key, metrics=None, expected_key=None):
     return await maybe_await(
             node.async_runtime.submit(
-                _send_k_find_value(node, host, port, key, metrics)))
+                _send_k_find_value(node, host, port, key, metrics, expected_key)))
 
 
-async def _send_k_find_value(node, host, port, key, metrics=None):
+async def _send_k_find_value(node, host, port, key, metrics=None, expected_key=None):
     host = getCanonicalIP(host)
     result, peer_key = await _dht_call(node, host, port, "find_value",
-            {"key": "%x" % key}, metrics)
+            {"key": "%x" % key}, metrics, expected_key)
     if "value" in result:
         updateNode(node.client, node.config, host, port, peer_key)
         return result["value"]
     return _nodes_response(node, host, port, result, peer_key)
 
 
-async def send_k_store(node, host, port, key, val, metrics=None):
+async def send_k_store(node, host, port, key, val, metrics=None, expected_key=None):
     return await maybe_await(
             node.async_runtime.submit(
-                _send_k_store(node, host, port, key, val, metrics)))
+                _send_k_store(node, host, port, key, val, metrics, expected_key)))
 
 
-async def _send_k_store(node, host, port, key, val, metrics=None):
+async def _send_k_store(node, host, port, key, val, metrics=None, expected_key=None):
     host = getCanonicalIP(host)
     result, peer_key = await _dht_call(node, host, port, "store_value",
-            {"key": "%x" % key, "val": fencode(val)}, metrics)
+            {"key": "%x" % key, "val": fencode(val)}, metrics, expected_key)
     updateNode(node.client, node.config, host, port, peer_key)
     logger.info("kSTORE to %s:%d finished", host, port)
     return ""
@@ -541,7 +550,8 @@ async def _k_find_node_impl(node, key, op_metrics=None, alpha=None, alpha_mode="
             candidate = pending.pop(0)
             host, port, node_id = candidate[0], candidate[1], candidate[2]
             task = asyncio.create_task(
-                send_k_find_node(node, host, port, key, metrics=op_metrics))
+                send_k_find_node(node, host, port, key, metrics=op_metrics,
+                    expected_key=_contact_key(candidate)))
             task.add_done_callback(_reap)
             in_flight[task] = candidate
         if not in_flight:
@@ -619,14 +629,17 @@ async def k_find_value(node, key, metrics=None, alpha=None, alpha_mode="fixed",
         cache.set(key, result)
         if value_policy in ("majority", "quorum") and len(values.counts) > 1:
             for responder in values.stale_responders(result):
-                host, port = responder
-                _spawn_background(node, send_k_store(node, host, port, key, result))
+                host, port, pub = responder
+                _spawn_background(node, send_k_store(node, host, port, key, result,
+                        expected_key=pub))
         return result
 
-    def _update_state(response, host, port):
+    def _update_state(response, host, port, pub=None):
         if not isinstance(response, dict):
-            if response is not None:
-                values.observe(response, responder=(host, port))
+            if response is not None and pub is not None:
+                values.observe(response, responder=(host, port, pub))
+            elif response is not None:
+                values.observe(response)
                 if op_metrics:
                     op_metrics.record_value_response()
                     op_metrics.set_value_found(True)
@@ -646,7 +659,8 @@ async def k_find_value(node, key, metrics=None, alpha=None, alpha_mode="fixed",
             # mark ourselves as queried
             initial = {'id': node.config.nodeID,
                        'k': _lookup_seed(node, key)}
-        exact = _update_state(initial, localhost, node.config.port)
+        exact = _update_state(initial, localhost, node.config.port,
+                node.config.identity.pub.hex())
         if exact is not None and not isinstance(exact, dict):
             should_return, result = values.should_return(value_policy, quorum=quorum)
             if should_return:
@@ -668,7 +682,8 @@ async def k_find_value(node, key, metrics=None, alpha=None, alpha_mode="fixed",
                 candidate = pending.pop(0)
                 host, port, node_id = candidate[0], candidate[1], candidate[2]
                 task = asyncio.create_task(
-                    send_k_find_value(node, host, port, key, metrics=op_metrics))
+                    send_k_find_value(node, host, port, key, metrics=op_metrics,
+                        expected_key=_contact_key(candidate)))
                 task.add_done_callback(_reap)
                 in_flight[task] = candidate
             if not in_flight:
@@ -691,7 +706,7 @@ async def k_find_value(node, key, metrics=None, alpha=None, alpha_mode="fixed",
                     logger.info("kFindValue %s request to %s:%d failed -- %s",
                             abbrv, host, port, str(exc))
                     continue
-                exact = _update_state(response, host, port)
+                exact = _update_state(response, host, port, _contact_key(candidate))
                 if exact is not None and not isinstance(exact, dict):
                     should_return, result = values.should_return(value_policy, quorum=quorum)
                     if should_return:
@@ -742,7 +757,8 @@ async def k_store(node, key, val, metrics=None, alpha=None, alpha_mode="fixed",
 
         tasks = {
             asyncio.create_task(
-                send_k_store(node, knode[0], knode[1], key, val, metrics=op_metrics)): knode
+                send_k_store(node, knode[0], knode[1], key, val, metrics=op_metrics,
+                    expected_key=_contact_key(knode))): knode
             for knode in knodes
         }
         for task in tasks:

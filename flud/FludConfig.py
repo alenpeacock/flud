@@ -234,7 +234,6 @@ class FludConfig:
         self.groupIDu = group_proof(self.identity.pub.hex(), self.groupIDr)
         self._setconf("identification", "nodeID", self.nodeID)
         self._setconf("identification", "groupIDu", self.groupIDu)
-        logger.debug('Kr = %s' % self.Kr.exportPrivateKey())
         logger.debug('Ku = %s' % self.Ku.exportPublicKey())
         logger.debug('nodeID = %s' % self.nodeID)
         

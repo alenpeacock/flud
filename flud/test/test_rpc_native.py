@@ -306,3 +306,41 @@ def test_value_store_batch_rechecks_admission_against_current_value(tmp_path):
     assert store.get(1) == b"v3" and store.get(2) == b"v2"
     assert (2, b"v2") in seen
     assert not [p for p in os.listdir(store.dir) if ".tmp-" in p]
+
+
+def test_concurrent_block_commits_respect_quota_and_survive_delete(tmp_path):
+    """Block commits fsync outside the store lock: the quota check reserves
+    space so concurrent commits can't overshoot it, and a delete that drops
+    the last owner leaves alone a block file a commit is installing."""
+    from flud.codec import share_key
+    from flud.protocol.BlockStore import BlockStore, QuotaExceeded
+
+    store = BlockStore(str(tmp_path / "blocks"), owner_quota=10 * 100)
+    try:
+        payloads = [os.urandom(100) for _ in range(16)]
+
+        async def put(data):
+            async def chunks():
+                yield data
+            try:
+                return await store.put_stream(share_key(data), chunks(), "peer")
+            except QuotaExceeded:
+                return None
+
+        async def all_puts():
+            return await asyncio.gather(*map(put, payloads))
+
+        results = _run(all_puts())
+        stored = [d for d, r in zip(payloads, results) if r is not None]
+        assert len(stored) == 10
+        assert all(store.exists(share_key(d)) for d in stored)
+        assert not store._reserved and not store._committing
+
+        # last owner deleted while another commit of the block is in flight
+        key = share_key(stored[0])
+        store._committing[key] = 1
+        assert not store.delete(key, "peer")
+        assert store.exists(key)
+        del store._committing[key]
+    finally:
+        store.close()

@@ -15,7 +15,8 @@ dependencies = [
     "wxpython (>=4.2.4,<5.0.0)",
     "pygments (>=2.20.0,<3.0.0)",
     "cryptography (>=44)",
-    "msgpack (>=1.1)"
+    "msgpack (>=1.1)",
+    "pyfastcdc (>=0.3.2,<0.4)"
 ]
 
 [project.optional-dependencies]

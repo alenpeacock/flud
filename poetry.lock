@@ -423,6 +423,104 @@ files = [
 ]
 
 [[package]]
+name = "pyfastcdc"
+version = "0.3.2"
+description = "A high-performance FastCDC 2020 implementation written in Python + Cython"
+optional = false
+python-versions = ">=3.6"
+groups = ["main"]
+files = [
+    {file = "pyfastcdc-0.3.2-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:d73179500bf09cd1f826db8561a67f0bf0ab1a8dddbe8af2307e37b8bb10858b"},
+    {file = "pyfastcdc-0.3.2-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:15376e6927e6a51fb0837d481fc049bcfbbdf7efaf2c15f477e9668316a93568"},
+    {file = "pyfastcdc-0.3.2-cp310-cp310-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ddd5eeae247da593b17cc708c71c3be5e237da88a6d4c5361e171fa37f16b4d2"},
+    {file = "pyfastcdc-0.3.2-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f44790d83ce84e3307ebb137461ffde8bcdd16f8a4cc51bd1d0f0b7d105443da"},
+    {file = "pyfastcdc-0.3.2-cp310-cp310-musllinux_1_2_aarch64.whl", hash = "sha256:5db92d90c94ad762d41e2a76facc318b04ef2ca570b79433ec437035c0a80aec"},
+    {file = "pyfastcdc-0.3.2-cp310-cp310-musllinux_1_2_x86_64.whl", hash = "sha256:a635ca39e69cb4a0db203d4d30af198797453b423a067a4c52a90d65ffc76f58"},
+    {file = "pyfastcdc-0.3.2-cp310-cp310-win32.whl", hash = "sha256:38d58ec3b5abf62f99f24c40a134de98d464fe24a5f46ef387da114c8d11ec4d"},
+    {file = "pyfastcdc-0.3.2-cp310-cp310-win_amd64.whl", hash = "sha256:8133c9377c85cbe9cf6157e34dc418b09278694294b7e7861799a2f49a9da43b"},
+    {file = "pyfastcdc-0.3.2-cp310-cp310-win_arm64.whl", hash = "sha256:cf74666a641710133e6b6dbc9c345ff8727fbc8f5d9d7d9146b7106841d33249"},
+    {file = "pyfastcdc-0.3.2-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:f5bff0c675245985a48a0ba7e41eeceb67fe4e72e0fe4dfd19bb1911239593dc"},
+    {file = "pyfastcdc-0.3.2-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:fd12cb7b2d267e1d31f3b909151260ce352b7fd9af6efe6d6983f813e36afedd"},
+    {file = "pyfastcdc-0.3.2-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:66808f752a74c455a4b3eb1770f0e30cb13d7d0d9d054efe34d345d0b2b4f677"},
+    {file = "pyfastcdc-0.3.2-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0befe9a905ee1797f9ca5e7796472e7ba3efd7b6ad8ca62cd151aed28416e4c6"},
+    {file = "pyfastcdc-0.3.2-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:c2e70ea33c4678bae66ea5e444f57362c348b5e19041d52057ea9f1e76c286f3"},
+    {file = "pyfastcdc-0.3.2-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:1647e92b3672f00bde03e2196184b3aacb51cbfff8ee25c0cad09c14e742fd7c"},
+    {file = "pyfastcdc-0.3.2-cp311-cp311-win32.whl", hash = "sha256:e6c74ff8ec24071d93c4df8dcfb87a4b80e8ec3463be9b2d334f13e9fd43aecf"},
+    {file = "pyfastcdc-0.3.2-cp311-cp311-win_amd64.whl", hash = "sha256:65d5b105d6e13c8777648732156f569e6c99c07549fefda98804221ec5d00888"},
+    {file = "pyfastcdc-0.3.2-cp311-cp311-win_arm64.whl", hash = "sha256:84ff0e28fa61dbe3289e5cdf5079bbf129e9c553f9cc89997c97b381f5b64736"},
+    {file = "pyfastcdc-0.3.2-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:050716adf1a93ee11f53413a0e98cc453dd8b21841d199a2cfade546480f93a5"},
+    {file = "pyfastcdc-0.3.2-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:70012d590685af06a21cd49e6ccca6a261588f459d592faa439f87a0f0a5d780"},
+    {file = "pyfastcdc-0.3.2-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:6bde6887192eccfbce368108d97f8e43bdc8f186389f92f6902506fbb5d6a2af"},
+    {file = "pyfastcdc-0.3.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:dbddaef09cb7716e8dccf29ad410304c3dd760801791857930073dc7fced1e65"},
+    {file = "pyfastcdc-0.3.2-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:5f69b1d728c3796f76e659778a6cf5531e17e1d1e721a339835eee497776d341"},
+    {file = "pyfastcdc-0.3.2-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:3310772c9e3fb217c6789f98c039ab45a8a617adf26bf8c3f7017bcda7a14183"},
+    {file = "pyfastcdc-0.3.2-cp312-cp312-win32.whl", hash = "sha256:c3d428b28417130ec3b6c99a173d825aeb4bb3d62322b51f4edab3bded1259d8"},
+    {file = "pyfastcdc-0.3.2-cp312-cp312-win_amd64.whl", hash = "sha256:461f86357bc811b204222c7c2c122dcd9ff7e1e432c35b1d7556320a4bc8b477"},
+    {file = "pyfastcdc-0.3.2-cp312-cp312-win_arm64.whl", hash = "sha256:2a7124093eed5ecbde0a8fde708e2a712808d527de407f1c8ffee21c08d34e6e"},
+    {file = "pyfastcdc-0.3.2-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:9095ef1f308673b8e88685e166107595823c23d6b38cf68d113e924acf4d3753"},
+    {file = "pyfastcdc-0.3.2-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:f7178cb8fd8fc60f16872c96f8374e4e2703b0ff6a5a7705f35acadebd7352b8"},
+    {file = "pyfastcdc-0.3.2-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0cf8f430684eb58cc9a48125ae53ddae1a200d52651c36dac3c6ae0c8bef578f"},
+    {file = "pyfastcdc-0.3.2-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b0dca06e840b04e06ed716e9f6975d02bed9ed4ac2958e7130ad361a0a9f40bb"},
+    {file = "pyfastcdc-0.3.2-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:cb2e4f02346485dfc1e522650d958cc5f834d4fa23e578ae1a9d53584ad506e9"},
+    {file = "pyfastcdc-0.3.2-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:212a5e134502ef2e9febfb5230cd5aa1f1c8ed916486c564f81837b5538317b6"},
+    {file = "pyfastcdc-0.3.2-cp313-cp313-win32.whl", hash = "sha256:e57ed36b125c545fb1122fcdc2a37c3e863ba33f53601bcba8701b1d5240b24c"},
+    {file = "pyfastcdc-0.3.2-cp313-cp313-win_amd64.whl", hash = "sha256:0d1ee0148379ac845d93c6b24e239523374600ba173294d2588eb12141468e0e"},
+    {file = "pyfastcdc-0.3.2-cp313-cp313-win_arm64.whl", hash = "sha256:390d61d54c9d54e3bda3468beea08b278ec13f781d8b8c67cf59fa697fc49b71"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:f746c40ee918ae13acd723dd906a375b7712847e69f90fbe4138a10aa9df3979"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:4c73e896977b45680e6c2e8ab2cf2f866439c697590e429a14fc2a6f7aa6de20"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:dabcef3fd673e1adb3f13cd9d6069d128e018b70b7d0df21bc4b19137886e8a3"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c5864b8275d2df70f791e3b6cb9567d125a096a11455b2cfa8123c62bb8bfbd2"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:70f3e0797e0b3a13bc138a2157056012602b4f23f9d31c9316851bbadeb015eb"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:fea831ca35ecea4fb490e4e5601748bd64f8402d29c9553baeb894650a2c2e40"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314-win32.whl", hash = "sha256:18820566ca01e8bf4557b57b0c98897d44968b65c638b512a7c5d07c8afa4275"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314-win_amd64.whl", hash = "sha256:25f9998d3eb869b6487cd105a5f9945aa7c021ec9e4add0fb22997a483911e2d"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314-win_arm64.whl", hash = "sha256:ede64da215e84653ff8c6b5551267c9adc95767704c52052252ec5eb092ab15f"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:e326a5b03c8791ad707dab23dc7f6a466672b8a8e3279afea58fc223792aa05f"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:8297ca4f86e21458608a625905e56bcdd508361e02ea493f26df5f922f3b65b8"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b01e46cde8a9162b155f835415c31a5443e28d548c22861e78a79f2b1a65373f"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9c38119a8151f2d4b35b74c8cd1a1715472e72687b91bda3b1cdefdc42fb5698"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:9f18c23df838b7b02a89062086de19594765e3a69231235a8dc6b98577ffcb5f"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:1224abdafb0c40f34d97d05ae4958e207e7ac709442987d3405a21ea1602159c"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314t-win32.whl", hash = "sha256:2d4fe4a7e55a6b652534ba8946a7a5df0768147f7bc6652f1ba5f75789b43dc6"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314t-win_amd64.whl", hash = "sha256:5e1e735f937e4a161b316979154f5e2d033530f1501d3e41bdef4351e5b55f8f"},
+    {file = "pyfastcdc-0.3.2-cp314-cp314t-win_arm64.whl", hash = "sha256:6fe664f4fff0caeba7c1b37522fd026808b5313d0f34d40317ae09193e33619b"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315-macosx_10_15_x86_64.whl", hash = "sha256:91cd6b8b03b3b449263a06d246bfcc29feacc82bc344f4fb4e6407cae53e3a66"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:ca5db81902ce67bffb42518a9c6d70f3499614316c4c5822c1c78a85f483ddc8"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3b974b5cf0adb3d4cdff5f71984659760846b9478f17a9021f106542aad82a47"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2230f9d245c1c472781513c223b8364bad15e0ab2e0d37c2c4451e00cc26bddb"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315-musllinux_1_2_aarch64.whl", hash = "sha256:4d8b74cdceea7fb4ccf9b0baa5053cb31d03b97f0eeb35c31fa808f9f1133bee"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315-musllinux_1_2_x86_64.whl", hash = "sha256:09ce7ae1f9e278ed4dac82bfe2e04a7a2dfeb6f050d93e3783eff398cde60f63"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315-win32.whl", hash = "sha256:4bb92dae4d163db7cb7f0f5c0d537c6f44cfee169e374e1facb58a3b51c04eb2"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315-win_amd64.whl", hash = "sha256:d171e80dbfd42639623463fbd4f4adf62f923e2a59b8a38beeee263e5aaf345a"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315-win_arm64.whl", hash = "sha256:b5c762d1a41c2b613dee47bfa6a8795b8dc3082e101d940e4707bcdcaeaff71f"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315t-macosx_10_15_x86_64.whl", hash = "sha256:4d6330889f34234861bce95feb469920824bfed248b5456eaddfb215471c7168"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:605fcaa9113f6af712e4ef7c1585572962fa5b4718ef431581db5d508801f7c7"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:57d6dd8da3bacc97aba648270a4f7f5358f41836b22637bf6daf9ade92c8ac19"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315t-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a87975bfbdc05416bcc84b7a653452cda2b0c9c1ce48d6768fd9fd15c081f1e2"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315t-musllinux_1_2_aarch64.whl", hash = "sha256:3b7d9e634d3dd2b8e40de37d83d6f9e44413720fe5622c004d9090201b141157"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:8c81c5af4300564c72a0b77377d08a35b46765b2238a773b54ee13aaefe12206"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315t-win32.whl", hash = "sha256:a8656c9671d93eab9987ad0bec38057565ca80502eaeecc92363abf88db7b308"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315t-win_amd64.whl", hash = "sha256:6fdb45633f0c6c6d84bc09c1a9104967a96425217b28fc8e02dd3173a0f99e1f"},
+    {file = "pyfastcdc-0.3.2-cp315-cp315t-win_arm64.whl", hash = "sha256:08e3f3b0c2c394a5b49022ec8c571ec2d499b72df70c38513bb0bebbf472c58f"},
+    {file = "pyfastcdc-0.3.2-cp39-cp39-macosx_10_9_x86_64.whl", hash = "sha256:3cf50756337d75ab17476ba794369276ef8939187e01d9e262141fbfac2a7414"},
+    {file = "pyfastcdc-0.3.2-cp39-cp39-macosx_11_0_arm64.whl", hash = "sha256:37e2dd2b0ce1470b19e7aec26dfd4c3bd1d500d0172f4663c760b9e6aac8b6ff"},
+    {file = "pyfastcdc-0.3.2-cp39-cp39-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:d6a58920170101313396913de16ccf8cf3974eed4553ef1a0e5b12884e58c23e"},
+    {file = "pyfastcdc-0.3.2-cp39-cp39-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c18e8116a1f0001873cfcadaee78690e1daf73762f1ea507b8f50d064be9ef31"},
+    {file = "pyfastcdc-0.3.2-cp39-cp39-musllinux_1_2_aarch64.whl", hash = "sha256:57344b44ed40b1519e883ad7fd7f9cdfb6d5bb4f3226eaf05bb8c0139cf402a1"},
+    {file = "pyfastcdc-0.3.2-cp39-cp39-musllinux_1_2_x86_64.whl", hash = "sha256:a75b8631695f580985dec0e63e323216e5bfd98d8b1bcb2debb54e54d57deb61"},
+    {file = "pyfastcdc-0.3.2-cp39-cp39-win32.whl", hash = "sha256:de0e359c00985b2a90d6517fdd98c2d2e34df6e14f49c8a229c8e7ac1c5f1cf2"},
+    {file = "pyfastcdc-0.3.2-cp39-cp39-win_amd64.whl", hash = "sha256:b7ba6da6e42d10d43904d3c779e64ac58ab168522510f9dc3bd99a16d50743fb"},
+    {file = "pyfastcdc-0.3.2-cp39-cp39-win_arm64.whl", hash = "sha256:745f2f5ca2dde11ae7cebb328ee6a6fabd3e5420ae56f23efe2197b239c1f3c8"},
+    {file = "pyfastcdc-0.3.2.tar.gz", hash = "sha256:498a44059ae42d186edea15c2fe899ffe9623fb64dafe5a99d7c2a5da3e36bba"},
+]
+
+[package.dependencies]
+typing_extensions = "*"
+
+[package.extras]
+dev = ["build", "cython", "pytest", "setuptools"]
+
+[[package]]
 name = "pygments"
 version = "2.20.0"
 description = "Pygments is a syntax highlighting package written in Python."
@@ -494,6 +592,18 @@ files = [
 [package.extras]
 jsonutil = ["simplejson (>=2.1.0)"]
 randcookie = ["zbase32 (>=1.0)"]
+
+[[package]]
+name = "typing-extensions"
+version = "4.16.0"
+description = "Backported and Experimental Type Hints for Python 3.9+"
+optional = false
+python-versions = ">=3.9"
+groups = ["main"]
+files = [
+    {file = "typing_extensions-4.16.0-py3-none-any.whl", hash = "sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"},
+    {file = "typing_extensions-4.16.0.tar.gz", hash = "sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5"},
+]
 
 [[package]]
 name = "wxpython"
@@ -608,4 +718,4 @@ dev = ["pytest", "pytest-asyncio"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.13"
-content-hash = "369e9538f62854c7d98365929c32fac6c5cb9ada7f103addd36db98c8a73c060"
+content-hash = "3949b1124a7420ae8e7c008bcefefd55f1f5f718b506295b5f2d6848b3613a78"

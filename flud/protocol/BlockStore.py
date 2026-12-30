@@ -98,6 +98,8 @@ class BlockStore:
         self._db.executescript(_SCHEMA)
         self._lock = threading.Lock()
         self._staged = {}
+        self._reserved = {}     # owner -> bytes being committed, not yet indexed
+        self._committing = {}   # block -> commits in progress
         for (key,) in self._db.execute(
                 "SELECT DISTINCT block FROM owners WHERE block NOT IN "
                 "(SELECT block FROM block_sizes)").fetchall():
@@ -171,17 +173,33 @@ class BlockStore:
 
     def _commit_block(self, key, tmp, dest, owner, size, metakey, meta, fsync):
         """Makes a verified temp file the stored block: durable on disk
-        before its ownership is recorded."""
+        before its ownership is recorded, which is before the put is
+        acknowledged.  The lock is held only for the quota check (which
+        reserves the space) and the index update, so commits of different
+        blocks fsync concurrently; a delete leaves alone a block file that
+        a commit is installing."""
         if fsync:
             with open(tmp, "rb+") as f:
                 os.fsync(f.fileno())
         with self._lock:
-            created = not os.path.exists(dest)
             self._check_quota(key, owner, size, metakey, meta)
+            self._reserved[owner] = self._reserved.get(owner, 0) + size
+            self._committing[key] = self._committing.get(key, 0) + 1
+        try:
+            created = not os.path.exists(dest)
             os.replace(tmp, dest)
             if fsync:
                 _fsync_dir(self.dir)
-            self._add_owner(key, owner, metakey, meta)
+            with self._lock:
+                self._add_owner(key, owner, metakey, meta)
+        finally:
+            with self._lock:
+                self._reserved[owner] -= size
+                if not self._reserved[owner]:
+                    del self._reserved[owner]
+                self._committing[key] -= 1
+                if not self._committing[key]:
+                    del self._committing[key]
         return created
 
     def _check_quota(self, key, owner, size, metakey, meta):
@@ -193,6 +211,7 @@ class BlockStore:
                 "SELECT COALESCE(SUM(size), 0), COALESCE(MAX(block=?), 0) "
                 "FROM block_sizes WHERE block IN "
                 "(SELECT block FROM owners WHERE owner=?)", (key, owner)).fetchone()
+        used += self._reserved.get(owner, 0)
         if not owns_block and used + size > self.owner_quota:
             raise QuotaExceeded("peer block quota exceeded")
 
@@ -204,7 +223,7 @@ class BlockStore:
     def _add_owner(self, key, owner, metakey, meta):
         # one transaction: one WAL sync instead of two, and atomic
         with self._db:
-            self._db.execute("BEGIN")
+            self._db.execute("BEGIN IMMEDIATE")
             self._db.execute("INSERT OR IGNORE INTO block_sizes VALUES (?,?)",
                              (key, self.size(key)))
             self._db.execute(
@@ -282,7 +301,7 @@ class BlockStore:
                             (key, owner))
             remaining = self._db.execute(
                     "SELECT COUNT(*) FROM owners WHERE block=?", (key,)).fetchone()[0]
-            if remaining == 0:
+            if remaining == 0 and key not in self._committing:
                 self._db.execute("DELETE FROM block_sizes WHERE block=?", (key,))
                 try:
                     os.remove(self.path(key))

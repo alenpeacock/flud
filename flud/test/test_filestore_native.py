@@ -155,6 +155,12 @@ def test_small_files_share_packs(flud_cluster, tmp_path):
 # dedup
 # --------------------------------------------------------------------------
 
+def _segment_count(node, key):
+    st = FileStore.state(node)
+    record = _run(_on_node(node, FileStore._load_record(node, st, FileStore.fdecode(key))))
+    return len(_run(_on_node(node, FileStore.record_segments(node, st, record))))
+
+
 @pytest.mark.integration
 def test_modified_file_only_uploads_changed_segments(flud_cluster, tmp_path, monkeypatch):
     monkeypatch.setattr(FileStore, "SEGMENT_SIZE", 128 * 1024)
@@ -162,22 +168,64 @@ def test_modified_file_only_uploads_changed_segments(flud_cluster, tmp_path, mon
     node = flud_cluster.client
     data = bytearray(os.urandom(128 * 1024 * 8))
     path = _write(tmp_path / "big.bin", bytes(data))
-    _, first = _measured(node, lambda: FileStore.store_file(node, path))
+    (key, _), first = _measured(node, lambda: FileStore.store_file(node, path))
     assert first.counters.get("segments_deduped", 0) == 0
+    total = _segment_count(node, key)
+    assert total >= 4
 
-    # unchanged re-store: every segment found locally, nothing encoded
+    # unchanged re-store: every segment found locally, nothing uploaded
     _, again = _measured(node, lambda: FileStore.store_file(node, path))
-    assert again.counters["segments_deduped"] == 8
+    assert again.counters["segments_deduped"] == total
     assert again.counters.get("shares", 0) == 0
 
-    # modify one segment in place: exactly one segment re-encoded
+    # modify one byte in place: only the segment holding it changes (a cut
+    # point moving can split it in two)
     data[128 * 1024 * 5 + 10] ^= 0xFF
     Path(path).write_bytes(bytes(data))
     (key, _), changed = _measured(node, lambda: FileStore.store_file(node, path))
-    assert changed.counters["segments_deduped"] == 7
+    assert changed.counters["segments_deduped"] >= _segment_count(node, key) - 2
     os.remove(path)
     _run(_on_node(node, FileStore.retrieve_file(node, key)))
     assert Path(path).read_bytes() == bytes(data)
+
+
+@pytest.mark.integration
+def test_insertion_only_uploads_segments_around_it(flud_cluster, tmp_path, monkeypatch):
+    """Content-defined segment boundaries follow the data, so bytes
+    inserted near the start of a file don't shift every later segment
+    (with fixed-size segments none of them would dedup)."""
+    monkeypatch.setattr(FileStore, "SEGMENT_SIZE", 128 * 1024)
+    monkeypatch.setattr(FileStore, "PACK_MAX", 16 * 1024)
+    node = flud_cluster.client
+    data = os.urandom(128 * 1024 * 12)
+    path = _write(tmp_path / "insert.bin", data)
+    _run(_on_node(node, FileStore.store_file(node, path)))
+    edited = data[:5000] + os.urandom(777) + data[5000:]
+    Path(path).write_bytes(edited)
+    (key, _), metrics = _measured(node, lambda: FileStore.store_file(node, path))
+    total = _segment_count(node, key)
+    assert total >= 6
+    assert metrics.counters["segments_deduped"] >= total - 2
+    os.remove(path)
+    _run(_on_node(node, FileStore.retrieve_file(node, key)))
+    assert Path(path).read_bytes() == edited
+
+
+def test_fixed_chunking_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr(FileStore, "SEGMENT_SIZE", 64 * 1024)
+    data = os.urandom(64 * 1024 * 3 + 5)
+    path = _write(tmp_path / "f.bin", data)
+    monkeypatch.setattr(FileStore, "CHUNKING", "fixed")
+    with open(path, "rb") as f:
+        read = FileStore._segment_reader(f)
+        sizes = [len(c) for c in iter(read, b"")]
+    assert sizes == [64 * 1024] * 3 + [5]
+    monkeypatch.setattr(FileStore, "CHUNKING", "cdc")
+    with open(path, "rb") as f:
+        read = FileStore._segment_reader(f)
+        chunks = list(iter(read, b""))
+    assert b"".join(chunks) == data
+    assert all(16 * 1024 <= len(c) <= 128 * 1024 for c in chunks[:-1])
 
 
 # --------------------------------------------------------------------------
@@ -316,7 +364,8 @@ def test_large_segment_list_is_stored_by_reference(fresh_cluster, tmp_path, monk
     record = _run(_on_node(node, FileStore._load_record(node, st, sK)))
     assert "segs" not in record and record["segs_depth"] >= 1
     segs = _run(_on_node(node, FileStore.record_segments(node, st, record)))
-    assert len(segs) == 41 and segs[0]["n"] == 4
+    assert sum(d["len"] for d in segs) == len(data)
+    assert len(segs) >= 20 and segs[0]["n"] == 4
     # no share is kept on the storing node itself: it must survive losing it
     me = "%064x" % int(node.config.nodeID, 16)
     assert all(nid != me for d in segs for _s, _k, nid in d["shares"])
@@ -411,3 +460,56 @@ def test_rebackup_replaces_only_unverifiable_shares(fresh_cluster, tmp_path, mon
         assert Path(path).read_bytes() == payload
 
     _run(_on_node(node, scenario()))
+
+
+@pytest.mark.integration
+def test_audit_spends_challenge_tokens_instead_of_downloading(
+        fresh_cluster, tmp_path, monkeypatch):
+    """The first audit of a share downloads it and precomputes single-use
+    nonce challenges; later audits spend those (about 64 bytes on the
+    wire) and still catch a share corrupted in a single byte."""
+    monkeypatch.setattr(FileStore, "SEGMENT_SIZE", 256 * 1024)
+    monkeypatch.setattr(FileStore, "PACK_MAX", 16 * 1024)
+    monkeypatch.setattr(FileStore, "AUDIT_TOKENS", 2)
+    node = fresh_cluster.client
+    st = FileStore.state(node)
+    path = _write(tmp_path / "t.bin", os.urandom(180_000))
+    key, _ = _run(_on_node(node, FileStore.store_file(node, path)))
+    desc = _run(_on_node(node, FileStore._load_record(
+        node, st, FileStore.fdecode(key))))["segs"][0]
+    n = desc["n"]
+
+    def audit():
+        metrics = FileOpMetrics("test")
+
+        async def go():
+            with metrics.bind():
+                return await FileStore.repair_segment(node, desc)
+
+        result = _run(_on_node(node, go()))
+        return result, metrics.counters
+
+    (lost, _), c = audit()
+    assert lost == 0 and c["shares_audited_by_download"] == n
+    assert all(st.audit.count(sh[1]) == 2 for sh in desc["shares"])
+
+    before = node.counters.snapshot()
+    (lost, _), c = audit()
+    received = node.counters.diff(node.counters.snapshot(), before).get("bytes_received", 0)
+    assert lost == 0 and c["shares_audited_by_token"] == n
+    assert not c.get("shares_audited_by_download")
+    assert received < 1024 * n
+
+    # a single flipped byte fails a token challenge, and the share is repaired
+    _, bad_key, _ = desc["shares"][0]
+    for holder in _share_holders(fresh_cluster, bad_key):
+        share = Path(holder.config.storedir) / bad_key
+        raw = bytearray(share.read_bytes())
+        raw[len(raw) // 2] ^= 1
+        share.write_bytes(bytes(raw))
+    (lost, repaired), c = audit()
+    assert c["shares_audited_by_token"] == n
+    assert (lost, repaired) == (1, 1)
+    # tokens used up: the next audit downloads and makes new ones
+    (lost, _), c = audit()
+    assert lost == 0 and c["shares_audited_by_download"] >= n - 1

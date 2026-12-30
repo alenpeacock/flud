@@ -48,7 +48,7 @@ class CmdClient:
             "list": "list a manifest directory's immediate children "
                      "(read from local metadata): 'list [path]' (default: /)",
             "putm": "store manifest",
-            "getm": "retrieve manifest",
+            "getm": "retrieve manifest: 'getm [archived-pointer-file]'",
             "node": "list known nodes",
             "buck": "print k buckets",
             "stor": "store a block to a given node: 'stor host:port,fname'",
@@ -80,7 +80,11 @@ class CmdClient:
             elif commandkey == "putm":
                 result = await self.client.sendPUTM()
             elif commandkey == "getm":
-                result = await self.client.sendGETM()
+                snapshot = ""
+                if len(commands) > 1:
+                    with open(commands[1]) as pointer_file:
+                        snapshot = pointer_file.read().strip()
+                result = await self.client.sendGETM(snapshot)
             elif commandkey == "node":
                 result = await self.client.sendDIAGNODE()
             elif commandkey == "buck":

@@ -53,8 +53,8 @@ async def retrieve_filename(node, filename):
     return await operation.run()
 
 
-async def retrieve_manifest(node):
-    return await _on_runtime(node, FileStore.retrieve_manifest(node))
+async def retrieve_manifest(node, snapshot=None):
+    return await _on_runtime(node, FileStore.retrieve_manifest(node, snapshot))
 
 
 async def update_manifest(node):

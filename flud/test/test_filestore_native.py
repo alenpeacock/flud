@@ -347,3 +347,28 @@ def test_large_segment_list_is_stored_by_reference(fresh_cluster, tmp_path, monk
             node, st, st.unseal(refreshed["r"]))))
     assert new_segs[3]["shares"] != desc["shares"]
     assert [d["si"] for d in new_segs] == [d["si"] for d in segs]
+
+
+@pytest.mark.integration
+def test_rebackup_rebuilds_when_indexed_shares_are_unrecoverable(
+        fresh_cluster, tmp_path, monkeypatch):
+    monkeypatch.setattr(FileStore, "PACK_MAX", 4096)
+    node = fresh_cluster.client
+    payload = os.urandom(8192)
+    path = _write(tmp_path / "rebackup.bin", payload)
+
+    async def scenario():
+        key, _ = await FileStore.store_file(node, path)
+        st = FileStore.state(node)
+        record = await FileStore._load_record(node, st, FileStore.fdecode(key))
+        desc = record["segs"][0]
+        for _, share_key, _ in desc["shares"][:desc["n"] - desc["k"] + 1]:
+            for holder in _share_holders(fresh_cluster, share_key):
+                share = Path(holder.config.storedir) / share_key
+                share.write_bytes(b"corrupt")
+        await FileStore.store_file(node, path)
+        Path(path).unlink()
+        await FileStore.retrieve_file(node, key)
+        assert Path(path).read_bytes() == payload
+
+    _run(_on_node(node, scenario()))

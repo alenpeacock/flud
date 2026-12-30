@@ -1,16 +1,14 @@
 import asyncio
-import binascii
 import logging
 import os
 import smtplib
 from email.message import EmailMessage
 
-from Cryptodome.Cipher import AES
-
-from flud.FludCrypto import FludRSA, generateRandom, hashstring
+from flud.FludCrypto import FludRSA, generateRandom
 import flud.FludFileOperations as FileOps
 from flud.fencode import fencode, fdecode
 from flud.async_runtime import maybe_await
+from flud.RecoveryCredentials import encrypt_credentials
 
 logger = logging.getLogger("flud.local.async_server")
 
@@ -196,13 +194,8 @@ class AsyncLocalServer:
             # records; without it a backup can't be recovered
             with open(os.path.join(self.config.fludhome, "identity.key")) as f:
                 private_key["id"] = f.read()
-            encoded = fencode(private_key)
-            key = AES.new(
-                binascii.unhexlify(hashstring(passphrase)),
-                AES.MODE_ECB,
-            )
-            encoded = "\x00" * (16 - (len(encoded) % 16)) + encoded
-            payload = fencode(key.encrypt(encoded))
+            payload = await asyncio.to_thread(
+                    encrypt_credentials, private_key, passphrase)
             message = EmailMessage()
             message["Subject"] = "Your encrypted flud credentials"
             message["From"] = "your_flud_client@localhost"
@@ -233,7 +226,8 @@ class AsyncLocalServer:
                 raise LookupError("no such manifest directory: %s" % path)
             return children
         if command == "GETM":
-            return await self._run_fileop(FileOps.retrieve_manifest, self.node)
+            snapshot = fdecode(fname) if fname else None
+            return await self._run_fileop(FileOps.retrieve_manifest, self.node, snapshot)
         if command == "PUTM":
             return await self._run_fileop(FileOps.update_manifest, self.node)
         host = fname[:fname.find(":")]

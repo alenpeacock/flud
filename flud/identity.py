@@ -3,8 +3,7 @@ identity.py -- node identity for the flud transport.
 
 Each node has an Ed25519 signing key; its node ID is SHA-256(raw public key)
 (256 bits, the same ID space the Kademlia layer already uses).  The key
-signs the transport handshake and backs the node's self-signed TLS
-certificate, so a connection to a node is pinned to its ID: a peer can't
+signs the transport handshake and certifies a separate TLS key, so a connection to a node is pinned to its ID: a peer can't
 claim an ID without holding the matching private key.
 
 An X25519 key is kept alongside for sealing data to this node (file keys,
@@ -31,12 +30,14 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey,
     X25519PublicKey,
 )
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import NameOID, ObjectIdentifier
 
 _RAW = serialization.Encoding.Raw
 _RAWPUB = serialization.PublicFormat.Raw
 _RAWPRIV = serialization.PrivateFormat.Raw
 _NOENC = serialization.NoEncryption()
+
+IDENTITY_OID = ObjectIdentifier("2.25.307333402209621174696551264363555181257")
 
 AUTH_CONTEXT = b"flud-transport-auth-v1"
 
@@ -125,13 +126,16 @@ class NodeIdentity:
         X25519 private key), creating and saving a new one if absent."""
         if os.path.exists(path):
             with open(path, "r") as f:
-                lines = [line.strip() for line in f if line.strip()]
-            sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(lines[0]))
-            xk = X25519PrivateKey.from_private_bytes(bytes.fromhex(lines[1]))
-            return cls(sk, xk)
+                return cls.from_text(f.read())
         ident = cls.generate()
         ident.save(path)
         return ident
+
+    @classmethod
+    def from_text(cls, text):
+        signing, sealing = (line.strip() for line in text.splitlines() if line.strip())
+        return cls(Ed25519PrivateKey.from_private_bytes(bytes.fromhex(signing)),
+                   X25519PrivateKey.from_private_bytes(bytes.fromhex(sealing)))
 
     def save(self, path):
         raw_sk = self._sk.private_bytes(_RAW, _RAWPRIV, _NOENC)
@@ -139,6 +143,8 @@ class NodeIdentity:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(raw_sk.hex() + "\n" + raw_xk.hex() + "\n")
+            f.flush()
+            os.fsync(f.fileno())
 
     def secret_seed(self):
         """The raw Ed25519 private seed.  Used to derive local secrets
@@ -154,7 +160,7 @@ class NodeIdentity:
 
     # -- TLS -----------------------------------------------------------------
     def tls_cert_paths(self, directory):
-        """Writes (once) a self-signed certificate for this identity's key
+        """Writes a certificate for a separate TLS key, signed by this identity
         and returns (cert_path, key_path) for ssl.load_cert_chain."""
         if self._cert_paths is not None:
             return self._cert_paths
@@ -164,9 +170,12 @@ class NodeIdentity:
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,
                 "flud-" + self.node_id[:16])])
         now = datetime.datetime.now(datetime.timezone.utc)
+        tls_key = Ed25519PrivateKey.generate()
         cert = (x509.CertificateBuilder()
                 .subject_name(name).issuer_name(name)
-                .public_key(self._sk.public_key())
+                .public_key(tls_key.public_key())
+                .add_extension(x509.UnrecognizedExtension(IDENTITY_OID, self.pub),
+                               critical=False)
                 .serial_number(x509.random_serial_number())
                 .not_valid_before(now - datetime.timedelta(days=1))
                 .not_valid_after(now + datetime.timedelta(days=3650))
@@ -175,7 +184,7 @@ class NodeIdentity:
             f.write(cert.public_bytes(serialization.Encoding.PEM))
         fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as f:
-            f.write(self._sk.private_bytes(serialization.Encoding.PEM,
+            f.write(tls_key.private_bytes(serialization.Encoding.PEM,
                     serialization.PrivateFormat.PKCS8, _NOENC))
         self._cert_paths = (cert_path, key_path)
         return self._cert_paths
@@ -203,7 +212,17 @@ def peer_key_from_ssl(ssl_object):
     der = ssl_object.getpeercert(binary_form=True)
     if not der:
         raise ValueError("peer presented no certificate")
-    pub = x509.load_der_x509_certificate(der).public_key()
+    cert = x509.load_der_x509_certificate(der)
+    try:
+        identity = cert.extensions.get_extension_for_oid(IDENTITY_OID).value.value
+    except x509.ExtensionNotFound:
+        # Earlier v3 certificates used the identity itself as the TLS key.
+        identity = None
+    if identity is not None:
+        key = Ed25519PublicKey.from_public_bytes(identity)
+        key.verify(cert.signature, cert.tbs_certificate_bytes)
+        return PeerKey(identity)
+    pub = cert.public_key()
     if not isinstance(pub, Ed25519PublicKey):
         raise ValueError("peer certificate key is not Ed25519")
     return PeerKey(pub.public_bytes(_RAW, _RAWPUB))

@@ -63,8 +63,8 @@ from flud.FludConfig import TrustDeltas
 from flud.identity import PeerKey
 from flud.protocol import FileOpMetrics
 from flud.protocol.FileOpMetrics import stage as _stage
-from flud.protocol.Publisher import (make_root_pointer, next_seq, publisher,
-        is_root_pointer, save_root_pointer, verify_root_pointer)
+from flud.protocol.Publisher import (is_root_pointer, make_root_pointer, next_seq,
+        publisher, save_root_pointer, verify_root_pointer)
 
 logger = logging.getLogger("flud.filestore")
 
@@ -110,33 +110,6 @@ def _vault_key(config):
     """Per-node key sealing file records, derived from the node's identity
     key (which must be backed up to recover a node anyway)."""
     return hashlib.sha256(b"flud-vault-v1|" + config.identity.secret_seed()).digest()
-
-
-class PublishedNodes:
-    """Manifest tree nodes already published (by hash) -- PUTM only
-    publishes what's new since the last one."""
-
-    def __init__(self, metadir):
-        self._db = sqlite3.connect(os.path.join(metadir, "segments.db"),
-                check_same_thread=False, isolation_level=None)
-        self._db.execute("CREATE TABLE IF NOT EXISTS published_nodes ("
-                "hash TEXT PRIMARY KEY)")
-        self._lock = threading.Lock()
-
-    def unpublished(self, hashes):
-        with self._lock:
-            have = {row[0] for row in self._db.execute(
-                    "SELECT hash FROM published_nodes")}
-        return [h for h in hashes if h not in have]
-
-    def mark(self, hashes):
-        with self._lock:
-            self._db.executemany("INSERT OR IGNORE INTO published_nodes VALUES (?)",
-                    [(h,) for h in hashes])
-
-    def clear(self):
-        with self._lock:
-            self._db.execute("DELETE FROM published_nodes")
 
 
 class RecoveryQueue:
@@ -372,7 +345,7 @@ class FileStoreState:
         self.vault_key = _vault_key(config)
         self.secret = codec.convergence_secret(config.groupIDr)
         self.index = SegmentIndex(config.metadir)
-        self.published_nodes = PublishedNodes(config.metadir)
+        self.publication_lock = asyncio.Lock()
         self.recovery = RecoveryQueue(config.metadir)
         self.inflight_segments = {}   # si -> Future(descriptor)
         self.repairing = set()        # si being repaired
@@ -478,7 +451,7 @@ async def store_segment(node, st, plaintext):
         seg_key = await asyncio.to_thread(codec.segment_key, st.secret, plaintext)
     si = codec.storage_index(seg_key)
     known = st.index.get(si)
-    if known is not None:
+    if known is not None and await _placement_healthy(node, known):
         FileOpMetrics.incr("segments_deduped")
         known["key"] = seg_key
         return known
@@ -507,11 +480,33 @@ async def store_segment(node, st, plaintext):
     return desc
 
 
+def _minimum_holders():
+    return max(1, _env_int("FLUD_MIN_INDEPENDENT_HOLDERS",
+                          1 if os.environ.get("FLUD_TEST_MODE") == "1" else 2))
+
+
+async def _placement_healthy(node, desc):
+    holders = {share[2] for share in desc["shares"]}
+    if len(desc["shares"]) != desc["n"] or len(holders) < _minimum_holders():
+        return False
+
+    async def _available(share):
+        try:
+            entry = await resolve_node(node, share[2])
+            data = await _get_share(node, entry, share[1])
+            return codec.verify_share(data, share[1])
+        except Exception:
+            return False
+
+    return all(await asyncio.gather(*map(_available, desc["shares"])))
+
+
 async def _store_segment_new(node, st, plaintext, seg_key, si):
     config = node.config
     nodes = candidate_nodes(config, CODE_N)
-    if not nodes:
-        raise RuntimeError("cannot store blocks to 0 nodes")
+    floor = _minimum_holders()
+    if len({entry[2] for entry in nodes}) < floor:
+        raise RuntimeError("segment placement has fewer than %d independent holders" % floor)
     k, n = codec.code_params(len(nodes), CODE_K, CODE_N)
     with _stage("encode"):
         _key, _si, shares, keys = await asyncio.to_thread(
@@ -543,10 +538,10 @@ async def _store_segment_new(node, st, plaintext, seg_key, si):
     with _stage("upload"):
         await asyncio.gather(*(_place(i) for i in range(n)))
     stored = [p for p in placed if p is not None]
-    needed = min(n, k + 1)
-    if len(stored) < needed:
-        raise RuntimeError("segment %s: only %d/%d shares stored (need %d)"
-                % (si[:12], len(stored), n, needed))
+    holders = {p[1] for p in stored}
+    if len(stored) < n or len(holders) < floor:
+        raise RuntimeError("segment %s: %d/%d shares stored on %d holders; need %d holders"
+                % (si[:12], len(stored), n, len(holders), floor))
     return {"si": si, "len": len(plaintext), "k": k, "n": n,
             "shares": [[i, p[0], p[1]] for i, p in enumerate(placed) if p is not None]}
 
@@ -771,16 +766,16 @@ async def store_file(node, filename):
     value = {"v": FORMAT_VERSION, "r": st.seal(record)}
     # published in the background, batched with other records (see
     # protocol/Publisher.py); PUTM flushes before committing the manifest
-    publisher(node).enqueue(sK, value)
     key = fencode(sK)
     with _stage("manifest_local"):
-        with open(os.path.join(config.metadir, key), "wb") as f:
-            f.write(fencode(value).encode("utf-8"))
+        await asyncio.to_thread(_write_file, os.path.join(config.metadir, key),
+                fencode(value).encode("utf-8"))
         await config.updateManifest(filename, (sK, int(time.time())))
         for parent in _pathsplit(filename):
             if parent != filename and not await config.getFromManifest(parent):
                 await config.updateManifest(parent, _filemetadata(parent))
-    return (key, {"kind": record["kind"], "size": size})
+    publisher(node).enqueue(sK, value)
+    return (key, {"kind": record["kind"], "size": size, "publication": "staged"})
 
 
 def _read_all(path):
@@ -897,10 +892,21 @@ async def record_segments(node, st, record, refs=None):
 
 
 def _write_file(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=".flud-write-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        dir_fd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 # --------------------------------------------------------------------------
@@ -929,9 +935,16 @@ async def _load_record_value(node, sK):
     return value, cached
 
 
+def _open_record(st, key, value):
+    record = st.unseal(value["r"])
+    if record_key(st, record["meta"]["path"], record["sha256"]) != key:
+        raise ValueError("file record does not match its key")
+    return record
+
+
 async def _load_record(node, st, sK):
     value, _cached = await _load_record_value(node, sK)
-    return st.unseal(value["r"])
+    return _open_record(st, sK, value)
 
 
 async def index_record(node, st, sK):
@@ -940,7 +953,7 @@ async def index_record(node, st, sK):
     index entries of its segments (which is what gets monitored and
     repaired).  Returns how many segments were new to the index."""
     value, cached = await _load_record_value(node, sK)
-    record = st.unseal(value["r"])
+    record = _open_record(st, sK, value)
     descs = []
     if record["kind"] == "pack":
         descs = [record["pack"]]
@@ -1088,45 +1101,113 @@ def manifest_node_key(st, node_hash):
             + node_hash.encode("ascii")).hexdigest(), 16)
 
 
-async def publish_manifest(node):
-    """PUTM: makes this node's backup set recoverable from the network.
+_MANIFEST_CHUNK_BYTES = 32768
+_MAX_MANIFEST_CHUNKS = 1024
 
-    1. flush pending file records (so everything the manifest references
-       is published);
-    2. publish manifest tree nodes not published before (sealed, under
-       opaque keys), batched;
-    3. publish a signed, sequence-numbered root pointer under the node's
-       ID, synchronously with a write quorum.
-    """
+
+def _manifest_chunk_key(st, node_hash, index):
+    return manifest_node_key(st, "%s/%d" % (node_hash, index))
+
+
+def _enqueue_manifest_node(pub, st, node_hash, tree_node):
+    raw = fencode(tree_node).encode("utf-8")
+    count = -(-len(raw) // _MANIFEST_CHUNK_BYTES)
+    if count > _MAX_MANIFEST_CHUNKS:
+        raise ValueError("manifest directory exceeds the maximum supported size")
+    key = manifest_node_key(st, node_hash)
+    if count == 1:
+        pub.enqueue(key, {"v": FORMAT_VERSION,
+                    "n": st.seal({"h": node_hash, "node": raw})})
+        return {key}
+    keys = {key}
+    for index in range(count):
+        chunk_key = _manifest_chunk_key(st, node_hash, index)
+        chunk = raw[index * _MANIFEST_CHUNK_BYTES:(index + 1) * _MANIFEST_CHUNK_BYTES]
+        pub.enqueue(chunk_key, {"v": FORMAT_VERSION,
+                    "n": st.seal({"h": node_hash, "i": index, "data": chunk})})
+        keys.add(chunk_key)
+    pub.enqueue(key, {"v": FORMAT_VERSION,
+                "n": st.seal({"h": node_hash, "chunks": count})})
+    return keys
+
+
+async def _read_manifest_node(node, st, node_hash):
+    async def _get(key):
+        raw = await node.client.k_find_value(key)
+        if not isinstance(raw, str) or not raw:
+            raise LookupError("manifest node %s not found" % node_hash)
+        value = st.unseal(fdecode(raw)["n"])
+        if value.get("h") != node_hash:
+            raise ValueError("manifest node %s: wrong content" % node_hash)
+        return value
+
+    value = await _get(manifest_node_key(st, node_hash))
+    if "node" in value:
+        return fdecode(value["node"])
+    count = value["chunks"]
+    if type(count) is not int or not 1 < count <= _MAX_MANIFEST_CHUNKS:
+        raise ValueError("invalid manifest chunk count")
+    parts = []
+    for start in range(0, count, 16):
+        indices = range(start, min(start + 16, count))
+        values = await asyncio.gather(*(_get(_manifest_chunk_key(st, node_hash, i))
+                                       for i in indices))
+        for index, part in zip(indices, values):
+            if part["i"] != index:
+                raise ValueError("invalid manifest chunk index")
+            parts.append(part["data"])
+    return fdecode(b"".join(parts))
+
+
+async def enqueue_snapshot(node, st, root_hash):
+    """Rebuild publication work from the persistent manifest and record cache."""
+    nodes = await node.config.walkManifestReachable(root_hash)
+    pub = publisher(node)
+    records = {ref[0] for _, tree_node in nodes
+               for ref in tree_node.get("children", {}).values()
+               if isinstance(ref, tuple) and len(ref) == 2}
+    for key in records:
+        value, _ = await _load_record_value(node, key)
+        _open_record(st, key, value)
+        value, changed = await refresh_record_value(node, st, value)
+        if changed:
+            await asyncio.to_thread(_write_file,
+                    os.path.join(node.config.metadir, fencode(key)),
+                    fencode(value).encode("utf-8"))
+        pub.enqueue(key, value)
+    for h, tree_node in nodes:
+        records.update(_enqueue_manifest_node(pub, st, h, tree_node))
+    return len(nodes), records
+
+
+async def publish_manifest(node):
+    """Publish the complete snapshot before advancing the signed root."""
     st = state(node)
     config = node.config
+    async with st.publication_lock:
+        root_hash = await config.snapshotManifestRoot()
+        if root_hash is None:
+            return None
+        count, keys = await enqueue_snapshot(node, st, root_hash)
+        failed = await publisher(node).flush(keys)
+        if failed:
+            raise RuntimeError("%d snapshot values could not be published" % len(failed))
+        previous = getattr(config, "manifest_cas", None)
+        pointer = make_root_pointer(config.identity,
+                next_seq(config.metadir, floor=previous["seq"] if previous else 0),
+                st.seal({"root": root_hash}))
+        await publish_root_pointer(node, pointer)
+        save_root_pointer(config.metadir, pointer)
+        config.manifest_cas = pointer
+        return {"fmt": 3, "root": root_hash, "published_nodes": count}
+
+
+async def publish_root_pointer(node, pointer):
+    key = int(node.config.nodeID, 16)
     pub = publisher(node)
-    with _stage("flush_records"):
-        failed = await pub.flush()
-    if failed:
-        raise RuntimeError("%d file records could not be published" % len(failed))
-    root_hash = await config.snapshotManifestRoot()
-    if root_hash is None:
-        logger.info("no local manifest tree yet -- nothing to publish")
-        return None
-    nodes = dict(await config.walkManifestReachable(root_hash))
-    fresh = st.published_nodes.unpublished(list(nodes))
-    FileOpMetrics.incr("manifest_nodes_published", len(fresh))
-    for h in fresh:
-        sealed = st.seal({"h": h, "node": fencode(nodes[h])})
-        pub.enqueue(manifest_node_key(st, h), {"v": FORMAT_VERSION, "n": sealed})
-    with _stage("publish_tree"):
-        failed = await pub.flush()
-    if failed:
-        raise RuntimeError("%d manifest nodes could not be published" % len(failed))
-    st.published_nodes.mark(fresh)
-    pointer = make_root_pointer(config.identity, next_seq(config.metadir),
-            st.seal({"root": root_hash}))
-    with _stage("publish_root"):
-        await node.client.k_store(int(config.nodeID, 16), pointer)
-    config.manifest_cas = pointer
-    save_root_pointer(config.metadir, pointer)
-    return {"fmt": 3, "root": root_hash, "published_nodes": len(fresh)}
+    pub.enqueue(key, pointer)
+    if await pub.flush({key}):
+        raise RuntimeError("manifest root did not reach metadata quorum")
 
 
 async def _fetch_root_pointer(node):
@@ -1136,7 +1217,7 @@ async def _fetch_root_pointer(node):
     from flud.protocol.ClientDHTPrimitives import send_k_find_value
     from flud.protocol.Membership import closest_known
     key = int(node.config.nodeID, 16)
-    best = None
+    best = getattr(node.config, "manifest_cas", None)
     targets = closest_known(node, key, FludkRouting.k)
 
     async def _ask(t):
@@ -1161,7 +1242,12 @@ async def _fetch_root_pointer(node):
     return best
 
 
-async def retrieve_manifest(node):
+async def retrieve_manifest(node, snapshot=None):
+    async with state(node).publication_lock:
+        return await _retrieve_manifest(node, snapshot)
+
+
+async def _retrieve_manifest(node, snapshot):
     """GETM / disaster recovery: rebuilds the local manifest tree from the
     network, one tree level at a time (all nodes of a level in parallel).
     The files' records are then re-indexed in the background, so that their
@@ -1169,7 +1255,11 @@ async def retrieve_manifest(node):
     st = state(node)
     config = node.config
     with _stage("fetch_root"):
-        pointer = await _fetch_root_pointer(node)
+        pointer = await _fetch_root_pointer(node) if snapshot is None else snapshot
+        if snapshot is not None and not (
+                is_root_pointer(snapshot) and verify_root_pointer(
+                    int(config.nodeID, 16), snapshot)):
+            raise ValueError("invalid archived manifest pointer")
     if pointer is None:
         raise LookupError("no manifest published for this node")
     root_hash = st.unseal(pointer["root"])["root"]
@@ -1185,13 +1275,7 @@ async def retrieve_manifest(node):
             local = await config.getManifestNode(h)
             if local is not None:
                 return h, local
-            raw = await node.client.k_find_value(manifest_node_key(st, h))
-            if not isinstance(raw, str) or not raw:
-                raise LookupError("manifest node %s not found" % h)
-            sealed = st.unseal(fdecode(raw)["n"])
-            if sealed.get("h") != h:
-                raise ValueError("manifest node %s: wrong content" % h)
-            tree_node = fdecode(sealed["node"])
+            tree_node = await _read_manifest_node(node, st, h)
             stored = await config.putManifestNode(tree_node)
             if stored != h:
                 raise ValueError("manifest node %s failed hash check" % h)
@@ -1208,11 +1292,11 @@ async def retrieve_manifest(node):
                 elif isinstance(ref, tuple) and len(ref) == 2:
                     records.add(fencode(ref[0]))
     await asyncio.to_thread(st.recovery.add, records)
+    # Keep the verified pointer and its sequence available after restart.
+    if snapshot is None:
+        save_root_pointer(config.metadir, pointer)
+        config.manifest_cas = pointer
     await config.setManifestRoot(root_hash)
-    # keep the root pointer republished, as if we had published it
-    config.manifest_cas = pointer
-    save_root_pointer(config.metadir, pointer)
-    st.published_nodes.mark(list(seen))
     node.check_holders_soon()
     return {"fmt": 3, "root": root_hash, "nodes_recovered": fetched}
 
@@ -1221,25 +1305,10 @@ async def retrieve_manifest(node):
 # repair
 # --------------------------------------------------------------------------
 
-def _share_len(desc):
-    ct_len = desc["len"] + 16  # GCM tag
-    piece = -(-ct_len // desc["k"]) if ct_len else 1
-    return codec.SHARE_HEADER_LEN + piece
-
-
 def repair_floor(k, n):
     """With fewer good shares than this, half of a segment's loss tolerance
     is used up, and it is repaired without waiting for the grace period."""
     return k + (n - k + 1) // 2
-
-
-async def _challenge_share(node, entry, key, length):
-    """Asks a holder for the SHA-256 of the whole share and checks it
-    against the share's content address."""
-    from flud.protocol.ClientPrimitives import send_verify
-    digest = await send_verify(PeerKey.from_wire(entry[3]), node, entry[0],
-            entry[1], key, 0, length)
-    return int(digest, 16) == fdecode(key)
 
 
 async def repair_segment(node, desc):
@@ -1267,7 +1336,6 @@ async def _repair_segment(node, st, desc):
     from flud.protocol.FludCommUtil import BadRequestException, NotFoundException
     config = node.config
     gone = st.index.gone()
-    length = _share_len(desc)
     k, n = desc["k"], desc["n"]
 
     async def _check(share):
@@ -1276,7 +1344,10 @@ async def _repair_segment(node, st, desc):
             return share, "lost"
         try:
             entry = await resolve_node(node, nid)
-            ok = await _challenge_share(node, entry, key, length)
+            FileOpMetrics.incr("shares_audited")
+            ok = codec.verify_share(await _get_share(node, entry, key), key)
+            if ok:
+                FileOpMetrics.incr("shares_audit_verified")
             return share, "ok" if ok else "lost"
         except (NotFoundException, BadRequestException):
             return share, "lost"
@@ -1327,6 +1398,8 @@ async def _repair_segment(node, st, desc):
     fresh = ([nd for nd in candidates if ids(nd) not in holders | failed]
              or [nd for nd in candidates if ids(nd) not in failed]
              or candidates)
+    if not fresh:
+        return len(missing), 0
     placed = []
     used = set()
     for i, shnum in enumerate(missing):
@@ -1388,13 +1461,13 @@ async def refresh_record_value(node, st, value):
     if record.get("kind") == "segments" and "segs" in record:
         record["segs"] = [_fresh(d) for d in record["segs"]]
     elif record.get("kind") == "segments":
-        segs = [_fresh(d) for d in await record_segments(node, st, record)]
-        if changed:
+        refs = []
+        segs = [_fresh(d) for d in await record_segments(node, st, record, refs=refs)]
+        if changed or any(_fresh(d) != d for d in refs[len(record["segs_ref"]):]):
             record.pop("segs_ref")
             record.pop("segs_depth")
             record.update(await store_seg_list(node, st, segs))
         else:
-            # the reference descriptors themselves may have been repaired
             record["segs_ref"] = [_fresh(d) for d in record["segs_ref"]]
     elif record.get("kind") == "pack":
         record["pack"] = _fresh(record["pack"])

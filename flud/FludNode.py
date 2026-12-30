@@ -16,7 +16,6 @@ import random
 import logging
 
 from flud.FludConfig import FludConfig
-from flud.fencode import fencode, fdecode
 from flud.protocol.AsyncLocal import AsyncLocalServer
 from flud.protocol.FludClient import FludClient
 from flud.protocol.NetSim import NetSim
@@ -59,7 +58,9 @@ class FludNode(object):
         # network emulation settings are resolved now, under this node's env
         self.netsim = NetSim()
         self.peers = PeerPool(self.config.identity, self.config.groupIDr,
-                self.config.port, counters=self.counters, netsim=self.netsim)
+                self.config.port, counters=self.counters, netsim=self.netsim,
+                known_key=self._known_peer_key,
+                require_pin=os.environ.get("FLUD_TEST_MODE") != "1")
         self.rpc_server = None
         self.local_server = None
         self._stopped = threading.Event()
@@ -70,6 +71,10 @@ class FludNode(object):
         self._republish_wake = asyncio.Event()
         self._holder_wake = asyncio.Event()
         self.dht_cache = _TTLCache(_default_cache_ttl_seconds())
+
+    def _known_peer_key(self, host, port):
+        return next((entry[3] for entry in self.config.routing.knownNodes()
+                     if entry[0] == host and int(entry[1]) == int(port)), None)
 
     def _initLogger(self):
         logger = logging.getLogger('flud')
@@ -118,39 +123,22 @@ class FludNode(object):
         from flud import FileStore
         from flud.protocol.Publisher import publisher
 
-        pub = publisher(self)
         st = FileStore.state(self)
-        root_hash = await self.config.snapshotManifestRoot()
-        reachable = await self.config.walkManifestReachable(root_hash)
-        for node_hash, node in reachable:
-            pub.enqueue(FileStore.manifest_node_key(st, node_hash),
-                    {"v": FileStore.FORMAT_VERSION,
-                     "n": st.seal({"h": node_hash, "node": fencode(node)})})
-            for ref in node.get("children", {}).values():
-                if not (isinstance(ref, tuple) and len(ref) == 2):
-                    continue
-                sK = ref[0]
-                try:
-                    cache_path = os.path.join(self.config.metadir, fencode(sK))
-                    with open(cache_path, "rb") as f:
-                        value = fdecode(f.read())
-                    # pick up share locations changed by repair
-                    value, changed = await FileStore.refresh_record_value(self, st, value)
-                    if changed:
-                        with open(cache_path, "wb") as f:
-                            f.write(fencode(value).encode("utf-8"))
-                    pub.enqueue(sK, value)
-                except Exception:
-                    continue
-        failed = await pub.flush()
-        if failed:
-            self.logger.info("republish: %d values failed", len(failed))
-        manifest_cas = getattr(self.config, "manifest_cas", None)
-        if manifest_cas:
-            try:
-                await self.client.k_store(int(self.config.nodeID, 16), manifest_cas)
-            except Exception as error:
-                self.logger.info("republish of root pointer failed: %s", error)
+        async with st.publication_lock:
+            pointer = getattr(self.config, "manifest_cas", None)
+            if pointer is None:
+                root_hash = await self.config.snapshotManifestRoot()
+            else:
+                root_hash = st.unseal(pointer["root"])["root"]
+            if root_hash is None:
+                return
+            _, keys = await FileStore.enqueue_snapshot(self, st, root_hash)
+            failed = await publisher(self).flush(keys)
+            if failed:
+                self.logger.warning("republish: %d values failed", len(failed))
+                return
+            if pointer is not None:
+                await FileStore.publish_root_pointer(self, pointer)
 
     async def _async_repair_loop(self):
         from flud import FileStore
@@ -212,7 +200,8 @@ class FludNode(object):
                 continue
             try:
                 updateNode(self.client, self.config, host, port,
-                        PeerKey.from_wire(pub), nid)
+                        PeerKey.from_wire(pub), nid,
+                        authoritative=self.address_book.verified(nid))
             except Exception:
                 self.logger.info("dropping bad address book entry %s", nid[:12])
         # a node is one of its own storage candidates (a standalone node
@@ -287,8 +276,20 @@ class FludNode(object):
         request_timeout = float(os.environ.get("FLUDGWCONNECT_TIMEOUT", "5.0"))
         delay = initial_delay
 
+        from flud.protocol.FludCommUtil import getCanonicalIP, updateNode
+
+        host = getCanonicalIP(host)
+        gateway_key = os.environ.get("FLUD_GATEWAY_KEY")
+        if gateway_key is None and os.environ.get("FLUD_TEST_MODE") != "1":
+            gateway_key = self._known_peer_key(host, port)
+            if gateway_key is None:
+                raise ValueError("set FLUD_GATEWAY_KEY to the gateway's trusted public key")
+
         for attempt in range(1, max_attempts + 1):
             try:
+                if gateway_key is not None:
+                    conn = await self.peers.get(host, port, expected_key=gateway_key)
+                    updateNode(self.client, self.config, host, port, conn.peer_key)
                 if request_timeout > 0:
                     knodes = await asyncio.wait_for(
                         self.client.send_k_find_node(

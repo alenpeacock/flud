@@ -103,3 +103,55 @@ def test_address_book_survives_restart(tmp_path, monkeypatch):
         assert len(revived.config.routing.knownExternalNodes()) >= 3
     finally:
         _stop_nodes(cluster.nodes)
+
+
+def test_publisher_splits_batches_by_wire_size(flud_node):
+    from flud.protocol.rpc import MAX_FRAME
+
+    node = flud_node
+    keys = list(range(256))
+    payload = b"x" * (MAX_FRAME // len(keys))
+    before = node.counters.snapshot().get("req store_value_many", 0)
+
+    async def publish():
+        pub = publisher(node)
+        for key in keys:
+            pub.enqueue(key, {"payload": payload})
+        return await pub.flush()
+
+    assert _run(_on(node, publish())) == {}
+    after = node.counters.snapshot()["req store_value_many"]
+    assert after - before > 1
+    assert all(node.rpc_handlers.values.get(key) is not None for key in keys)
+
+
+def test_private_network_bootstrap_and_commit_require_pinned_peer(tmp_path, monkeypatch):
+    from flud import FludFileOperations
+    from flud.test._standalone import start_test_node
+
+    monkeypatch.delenv("FLUD_TEST_MODE")
+    monkeypatch.delenv("FLUD_GATEWAY_KEY", raising=False)
+    monkeypatch.setenv("FLUD_GROUP_SECRET", "test-private-network-secret-7368d9eb")
+    monkeypatch.setenv("FLUDHOME", str(tmp_path / "gateway"))
+    gateway = start_test_node(18420)
+    try:
+        monkeypatch.setenv("FLUDHOME", str(tmp_path / "client"))
+        client = start_test_node(18421)
+        try:
+            with pytest.raises(ValueError, match="FLUD_GATEWAY_KEY"):
+                _run(_on(client, client._async_connectViaGateway("127.0.0.1", 18420)))
+            source = tmp_path / "payload.txt"
+            source.write_bytes(b"inline file on a private network")
+            _run(FludFileOperations.store_file(client, str(source)))
+            with pytest.raises(RuntimeError, match="snapshot values"):
+                _run(FludFileOperations.update_manifest(client))
+            assert client.config.manifest_cas is None
+
+            monkeypatch.setenv("FLUD_GATEWAY_KEY", gateway.config.identity.peer_key.wire())
+            _run(_on(client, client._async_connectViaGateway("127.0.0.1", 18420)))
+            published = _run(FludFileOperations.update_manifest(client))
+            assert published["root"] == _run(FludFileOperations.retrieve_manifest(client))["root"]
+        finally:
+            client.stop()
+    finally:
+        gateway.stop()

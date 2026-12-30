@@ -37,7 +37,7 @@ from flud.identity import PeerKey
 logger = logging.getLogger("flud.membership")
 
 GOSSIP_INTERVAL_S = float(os.environ.get("FLUD_GOSSIP_INTERVAL_S", 15))
-GOSSIP_MAX_MEMBERS = 4096
+GOSSIP_MAX_MEMBERS = 256
 MEMBER_TTL_S = float(os.environ.get("FLUD_MEMBER_TTL_S", 6 * 3600))
 SUSPECT_FAILURES = 3
 FLUSH_INTERVAL_S = 30.0
@@ -51,18 +51,25 @@ class AddressBook:
         self._db.execute("CREATE TABLE IF NOT EXISTS peers ("
                 "id TEXT PRIMARY KEY, host TEXT, port INTEGER, pub TEXT, "
                 "last_seen REAL, failures INTEGER)")
+        if "direct" not in {row[1] for row in self._db.execute("PRAGMA table_info(peers)")}:
+            self._db.execute("ALTER TABLE peers ADD COLUMN direct INTEGER NOT NULL DEFAULT 0")
+        self._direct = set()
         self._lock = threading.Lock()
         self.entries = {}       # id_hex -> [host, port, pub, last_seen, failures]
         self._dirty = set()
         self._digest = None
         for row in self._db.execute(
-                "SELECT id, host, port, pub, last_seen, failures FROM peers"):
+                "SELECT id, host, port, pub, last_seen, failures, direct FROM peers"):
             self.entries[row[0]] = [row[1], int(row[2]), row[3], row[4] or 0.0,
                     row[5] or 0]
+            if row[6]:
+                self._direct.add(row[0])
 
     def seen(self, nid, host, port, pub, when=None, direct=True):
         when = time.time() if when is None else when
         with self._lock:
+            if direct:
+                self._direct.add(nid)
             cur = self.entries.get(nid)
             if cur is None:
                 self.entries[nid] = [host, int(port), pub, when, 0]
@@ -72,9 +79,12 @@ class AddressBook:
                     cur[0], cur[1] = host, int(port)
                     cur[4] = 0
                 cur[2] = pub
-                if when > cur[3]:
+                if direct and when > cur[3]:
                     cur[3] = when
             self._dirty.add(nid)
+
+    def verified(self, nid):
+        return nid in self._direct
 
     def failed(self, nid):
         with self._lock:
@@ -117,8 +127,12 @@ class AddressBook:
         now = time.time()
         rows = [(nid, e) for nid, e in list(self.entries.items())
                 if e[4] < SUSPECT_FAILURES and (not e[3] or now - e[3] <= MEMBER_TTL_S)]
-        rows.sort(key=lambda r: -r[1][3])
-        return [[e[0], e[1], nid, e[2], e[3]] for nid, e in rows[:limit]]
+        if len(rows) > limit:
+            verified = [row for row in rows if self.verified(row[0])]
+            hints = [row for row in rows if not self.verified(row[0])]
+            rows = random.sample(verified, min(limit, len(verified)))
+            rows += random.sample(hints, min(limit - len(rows), len(hints)))
+        return [[e[0], e[1], nid, e[2]] for nid, e in rows]
 
     def expire(self, now=None):
         now = time.time() if now is None else now
@@ -127,6 +141,7 @@ class AddressBook:
                      if e[3] and now - e[3] > MEMBER_TTL_S * 2]
             for nid in stale:
                 del self.entries[nid]
+                self._direct.discard(nid)
                 self._dirty.add(nid)
             if stale:
                 self._digest = None
@@ -142,9 +157,9 @@ class AddressBook:
                 if e is None:
                     gone.append((nid,))
                 else:
-                    rows.append((nid, e[0], e[1], e[2], e[3], e[4]))
+                    rows.append((nid, e[0], e[1], e[2], e[3], e[4], int(self.verified(nid))))
         if rows:
-            self._db.executemany("INSERT OR REPLACE INTO peers VALUES (?,?,?,?,?,?)", rows)
+            self._db.executemany("INSERT OR REPLACE INTO peers VALUES (?,?,?,?,?,?,?)", rows)
         if gone:
             self._db.executemany("DELETE FROM peers WHERE id=?", gone)
 
@@ -193,14 +208,12 @@ def _merge(node, members):
     from flud.protocol.FludCommUtil import getCanonicalIP, updateNode
     for m in members[:GOSSIP_MAX_MEMBERS]:
         try:
-            host, port, nid, pub, last_seen = m[0], int(m[1]), m[2], m[3], float(m[4] or 0)
+            host, port, nid, pub = m[0], int(m[1]), m[2], m[3]
             key = PeerKey.from_wire(pub)
-            if key.id() != nid or not host:
+            if key.id() != nid or not host or not 0 < port < 65536:
                 continue
             updateNode(node.client, node.config, getCanonicalIP(host), port, key,
                     nid, authoritative=False)
-            node.address_book.seen(nid, getCanonicalIP(host), port, pub,
-                    when=min(last_seen, time.time()), direct=False)
         except Exception:
             continue
 
@@ -210,14 +223,16 @@ async def gossip_once(node):
     peers = [e for e in book.live() if "%064x" % e[2] != node.config.nodeID]
     if not peers:
         return False
-    host, port, _nid, _pub = random.choice(peers)
+    host, port, _nid, pub = random.choice(peers)
     try:
-        conn = await node.peers.get(host, port)
+        conn = await node.peers.get(host, port, expected_key=pub)
         result = await conn.call("members", {"digest": book.digest(),
                 "members": book.export()}, timeout=10.0)
     except Exception as exc:
         logger.debug("gossip with %s:%s failed: %s", host, port, exc)
         return False
+    from flud.protocol.FludCommUtil import updateNode
+    updateNode(node.client, node.config, host, port, conn.peer_key)
     if "members" in result:
         _merge(node, result["members"])
     return True

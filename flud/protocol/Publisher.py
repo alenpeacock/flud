@@ -31,6 +31,8 @@ import logging
 import os
 import time
 
+import msgpack
+
 import flud.FludkRouting as FludkRouting
 from flud.fencode import fencode, fdecode
 from flud.identity import PeerKey
@@ -44,9 +46,14 @@ MAX_ATTEMPTS = 4
 RPC_TIMEOUT_S = 30.0
 
 
+METADATA_REPLICA_TARGET = int(os.environ.get("FLUD_METADATA_REPLICA_TARGET", 12))
+
+
 def _write_quorum(n):
     from flud.protocol.ClientDHTPrimitives import _normalize_write_quorum
-    return _normalize_write_quorum(None, n)
+    minimum = int(os.environ.get("FLUD_MIN_METADATA_REPLICAS",
+                                 1 if os.environ.get("FLUD_TEST_MODE") == "1" else 2))
+    return max(minimum, _normalize_write_quorum(METADATA_REPLICA_TARGET, n))
 
 
 async def _targets_for(node, key):
@@ -64,7 +71,7 @@ class Publisher:
     def __init__(self, node):
         self.node = node
         self._pending = {}       # key -> (val, attempts)
-        self._inflight = 0
+        self._inflight = set()
         self._wake = None
         self._idle = None
         self._task = None
@@ -87,19 +94,23 @@ class Publisher:
         self._wake.set()
 
     def pending_count(self):
-        return len(self._pending) + self._inflight
+        return len(self._pending) + len(self._inflight)
 
-    async def flush(self):
+    async def flush(self, keys=None):
         """Waits until everything enqueued so far is published (or has
         permanently failed).  Returns {key: error} for failures."""
         if self._task is None:
             return {}
         self._wake.set()
-        while self._pending or self._inflight:
+        while True:
+            pending = self._pending.keys() | self._inflight
+            if not pending or (keys is not None and pending.isdisjoint(keys)):
+                break
             self._idle.clear()
             self._wake.set()
             await self._idle.wait()
-        return dict(self.failed)
+        return {key: error for key, error in self.failed.items()
+                if keys is None or key in keys}
 
     async def _run(self):
         while True:
@@ -114,7 +125,7 @@ class Publisher:
             batch = {}
             for key in list(self._pending)[:BATCH_MAX]:
                 batch[key] = self._pending.pop(key)
-            self._inflight += len(batch)
+            self._inflight.update(batch)
             try:
                 await self._publish(batch)
             except Exception:
@@ -122,17 +133,18 @@ class Publisher:
                 for key, (val, attempts) in batch.items():
                     self._retry(key, val, attempts, "batch error")
             finally:
-                self._inflight -= len(batch)
+                self._inflight.difference_update(batch)
+                self._idle.set()
             if self._pending:
                 self._wake.set()
-            else:
-                self._idle.set()
 
     def _retry(self, key, val, attempts, error):
+        if key in self._pending:
+            return
         if attempts + 1 >= MAX_ATTEMPTS:
             self.failed[key] = error
             logger.warning("giving up publishing %s: %s", fencode(key)[:16], error)
-        elif key not in self._pending:
+        else:
             self._pending[key] = (val, attempts + 1)
 
     async def _publish(self, batch):
@@ -157,17 +169,38 @@ class Publisher:
                 continue
             targets_of[key] = targets
             for t in targets:
-                addr = (t[0], int(t[1]))
-                by_node.setdefault(addr, []).append(key)
-        acks = {key: 0 for key in targets_of}
+                target = (t[0], int(t[1]), t[3])
+                by_node.setdefault(target, []).append(key)
+        acks = {key: set() for key in targets_of}
 
-        async def _send(addr, keys):
+        async def _send(target, keys):
             from flud.protocol.FludCommUtil import updateNode
-            for i in range(0, len(keys), ITEMS_PER_RPC):
-                chunk = keys[i:i + ITEMS_PER_RPC]
-                items = [["%x" % key, fencode(batch[key][0])] for key in chunk]
+            from flud.protocol.rpc import MAX_FRAME
+
+            addr = target[:2]
+            batch_keys = []
+            items = []
+            size = 1024  # space for the RPC envelope
+            groups = []
+            for key in keys:
                 try:
-                    conn = await node.peers.get(addr[0], addr[1])
+                    item = ["%x" % key, fencode(batch[key][0])]
+                except ValueError:
+                    continue
+                length = len(msgpack.packb(item, use_bin_type=True))
+                if length + 1024 > MAX_FRAME:
+                    continue
+                if size + length > MAX_FRAME or len(items) == ITEMS_PER_RPC:
+                    groups.append((batch_keys, items))
+                    batch_keys, items, size = [], [], 1024
+                batch_keys.append(key)
+                items.append(item)
+                size += length
+            if items:
+                groups.append((batch_keys, items))
+            for chunk, items in groups:
+                try:
+                    conn = await node.peers.get(*addr, expected_key=target[2])
                     result = await conn.call("store_value_many", {"items": items},
                             timeout=RPC_TIMEOUT_S)
                 except Exception as exc:
@@ -175,23 +208,24 @@ class Publisher:
                             addr[0], addr[1], exc)
                     book = getattr(node, "address_book", None)
                     if book is not None:
-                        book.failed_addr(addr[0], addr[1])
+                        book.failed_addr(*addr)
                     return
                 updateNode(node.client, node.config, addr[0], addr[1], conn.peer_key)
                 for key, ok in zip(chunk, result.get("ok", [])):
                     if ok:
-                        acks[key] += 1
+                        acks[key].add(conn.peer_key.id())
 
         await asyncio.gather(*(_send(addr, keys) for addr, keys in by_node.items()))
         cache = _node_dht_cache(node)
         for key, targets in targets_of.items():
             val, attempts = batch[key]
-            if acks[key] >= _write_quorum(len(targets)):
+            if len(acks[key]) >= _write_quorum(len(targets)):
                 self.published += 1
+                self.failed.pop(key, None)
                 cache.set(key, fencode(val))
             else:
                 self._retry(key, val, attempts,
-                        "quorum not reached (%d/%d)" % (acks[key], len(targets)))
+                        "quorum not reached (%d/%d)" % (len(acks[key]), len(targets)))
 
 
 def publisher(node):
@@ -227,12 +261,13 @@ def is_root_pointer(value):
 
 def verify_root_pointer(key_int, value):
     try:
+        if type(value["seq"]) is not int or value["seq"] < 1:
+            return False
         key = PeerKey.from_wire(value["pub"])
-    except Exception:
+        return key.int_id() == key_int and key.verify(
+                value["sig"], _root_message(key_int, value["seq"], value["root"]))
+    except (KeyError, TypeError, ValueError):
         return False
-    if key.int_id() != key_int:
-        return False
-    return key.verify(value["sig"], _root_message(key_int, value["seq"], value["root"]))
 
 
 def check_value_update(key_int, new_value, old_encoded):
@@ -249,20 +284,32 @@ def check_value_update(key_int, new_value, old_encoded):
             return "bad root pointer signature"
         if is_root_pointer(old) and int(new_value["seq"]) < int(old["seq"]):
             return "stale root pointer (seq %s < %s)" % (new_value["seq"], old["seq"])
+        if is_root_pointer(old) and new_value["seq"] == old["seq"] and new_value != old:
+            return "conflicting root pointer at the same sequence"
         return None
     if is_root_pointer(old):
         return "refusing unsigned overwrite of a root pointer"
     return None
 
 
-def save_root_pointer(metadir, pointer):
-    """Keeps the last published root pointer, so that it is still
-    republished after a restart."""
-    path = os.path.join(metadir, "root.pointer")
+def _write_root_state(metadir, name, text):
+    path = os.path.join(metadir, name)
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
-        f.write(fencode(pointer))
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
+    fd = os.open(metadir, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save_root_pointer(metadir, pointer):
+    """Keep the last published root pointer available after a restart."""
+    _write_root_state(metadir, "root.pointer", fencode(pointer))
 
 
 def load_root_pointer(metadir, key_int):
@@ -282,7 +329,7 @@ def load_root_pointer(metadir, key_int):
     return pointer
 
 
-def next_seq(metadir):
+def next_seq(metadir, floor=0):
     """Monotonic sequence numbers for this node's root pointer."""
     path = os.path.join(metadir, "root.seq")
     last = 0
@@ -291,7 +338,6 @@ def next_seq(metadir):
             last = int(f.read().strip() or 0)
     except (OSError, ValueError):
         pass
-    seq = max(last + 1, int(time.time() * 1000))
-    with open(path, "w") as f:
-        f.write(str(seq))
+    seq = max(max(last, floor) + 1, int(time.time() * 1000))
+    _write_root_state(metadir, "root.seq", str(seq))
     return seq

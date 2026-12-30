@@ -192,8 +192,8 @@ class AsyncLocalClient:
     async def sendLIST(self, path=""):
         return await self.request("LIST", path)
 
-    async def sendGETM(self):
-        return await self.request("GETM")
+    async def sendGETM(self, snapshot=""):
+        return await self.request("GETM", snapshot)
 
     async def sendPUTM(self):
         return await self.request("PUTM")

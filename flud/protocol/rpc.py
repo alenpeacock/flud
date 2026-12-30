@@ -54,6 +54,10 @@ PROTOCOL = 2
 REQ, RESP, ERR, DATA, END = range(5)
 CHUNK = 256 * 1024
 MAX_FRAME = 4 * 1024 * 1024
+MAX_BODY = 64 * 1024 * 1024
+MAX_BUFFERED_BODY = 8 * 1024 * 1024
+MAX_PEER_REQUESTS = 128
+REQUEST_DEADLINE = 120
 HANDSHAKE_TIMEOUT = 10.0
 DIAL_TIMEOUT = 5.0
 IDLE_CLOSE_S = 300.0
@@ -116,6 +120,8 @@ def _error_from(code, message):
 
 def _pack(frame):
     payload = msgpack.packb(frame, use_bin_type=True)
+    if len(payload) > MAX_FRAME:
+        raise RpcBadRequest("frame too large")
     return _LEN.pack(len(payload)) + payload
 
 
@@ -136,8 +142,17 @@ class BodyStream:
         self._idle_timeout = idle_timeout
         self._done = False
         self.received = 0
+        self._buffered = 0
+        self._total = 0
 
     def _feed(self, chunk):
+        if not isinstance(chunk, bytes) or not chunk or len(chunk) > CHUNK:
+            raise RpcConnectionError("invalid body chunk")
+        self._buffered += len(chunk)
+        self._total += len(chunk)
+        if (self._total > MAX_BODY or self._buffered > MAX_BUFFERED_BODY
+                or self._queue.qsize() >= 256):
+            raise RpcConnectionError("body limit exceeded")
         self._queue.put_nowait(chunk)
 
     def _end(self, exc=None):
@@ -159,6 +174,7 @@ class BodyStream:
         if isinstance(item, BaseException):
             self._done = True
             raise item
+        self._buffered -= len(item)
         self.received += len(item)
         return item
 
@@ -347,15 +363,17 @@ class RpcConnection:
                 elif kind == REQ:
                     if self._server is None:
                         raise RpcConnectionError("unexpected request from server side")
+                    if len(self._tasks) >= MAX_PEER_REQUESTS or rid in self._streams:
+                        raise RpcConnectionError("request limit exceeded")
                     method, args = frame[2], frame[3] or {}
                     body = None
                     if args.pop("_body", False):
                         body = BodyStream(idle_timeout=60.0)
                         self._streams[rid] = body
                     task = asyncio.get_running_loop().create_task(
-                            self._serve(rid, method, args, body))
+                            self._serve_with_deadline(rid, method, args, body))
                     self._tasks.add(task)
-                    task.add_done_callback(self._tasks.discard)
+                    task.add_done_callback(self._request_done)
                 else:
                     raise RpcConnectionError("unknown frame type %r" % kind)
         except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
@@ -367,7 +385,16 @@ class RpcConnection:
             logger.warning("rpc protocol error from %s: %s", self.peer_addr, exc)
             self._shutdown(RpcConnectionError("protocol error: %s" % exc))
 
+    def _request_done(self, task):
+        self._tasks.discard(task)
+        if not task.cancelled() and isinstance(task.exception(), TimeoutError):
+            self._shutdown(RpcConnectionError("request deadline exceeded"))
+
     # -- server side ---------------------------------------------------------
+    async def _serve_with_deadline(self, rid, method, args, body):
+        async with asyncio.timeout(REQUEST_DEADLINE):
+            await self._serve(rid, method, args, body)
+
     async def _serve(self, rid, method, args, body):
         server = self._server
         try:
@@ -417,6 +444,8 @@ class RpcConnection:
             if not fut.done():
                 fut.set_exception(exc)
         self._pending.clear()
+        for task in tuple(self._tasks):
+            task.cancel()
         for stream in self._streams.values():
             stream._end(exc)
         self._streams.clear()
@@ -524,6 +553,9 @@ class RpcServer:
             logger.info("inbound handshake from %s failed: %s", addr, exc)
             writer.close()
             return
+        if sum(conn.peer_key == peer for conn in self._conns) >= 4:
+            writer.close()
+            return
         conn = RpcConnection(reader, writer, peer, (addr[0], addr[1]),
                 server=self, counters=self.counters, netsim=self.netsim,
                 advertised_port=port)
@@ -556,13 +588,15 @@ class PeerPool:
     by every concurrent request to that peer."""
 
     def __init__(self, identity, group_secret, listen_port, *, counters=None,
-            netsim=None):
+            netsim=None, known_key=None, require_pin=False):
         self.identity = identity
         self.group_secret = group_secret
         self.listen_port = listen_port
         self.counters = counters if counters is not None else TransportCounters()
         self.netsim = netsim if netsim is not None else NetSim()
         self._ssl = NodeIdentity.client_ssl_context()
+        self._known_key = known_key
+        self._require_pin = require_pin
         self._conns = {}
         self._dialing = {}
         self._reaper = None
@@ -571,6 +605,10 @@ class PeerPool:
         return (host, int(port))
 
     async def get(self, host, port, expected_key=None):
+        if expected_key is None and self._known_key is not None:
+            expected_key = self._known_key(host, port)
+        if expected_key is None and self._require_pin:
+            raise PeerKeyMismatch("no trusted peer key for %s:%s" % (host, port))
         key = self._key(host, port)
         conn = self._conns.get(key)
         if conn is not None and not conn.closed:

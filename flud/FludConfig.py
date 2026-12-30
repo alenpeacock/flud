@@ -7,6 +7,7 @@ manages configuration file for flud backup.
 
 import os, sys, socket, re, logging, time, threading, asyncio, sqlite3
 import configparser
+import tempfile
 
 import flud.FludCrypto as FludCrypto
 from flud.FludCrypto import FludRSA
@@ -184,7 +185,7 @@ class FludConfig:
             os.mkdir(self.fludhome, 0o700)
 
         self.fludconfig = self.fludhome+"/flud.conf"
-        self.configParser = configparser.ConfigParser()
+        self.configParser = configparser.ConfigParser(interpolation=None)
         if not os.path.isfile(self.fludconfig):
             conffile = open(self.fludconfig, "w")
         else:
@@ -236,8 +237,6 @@ class FludConfig:
         logger.debug('Kr = %s' % self.Kr.exportPrivateKey())
         logger.debug('Ku = %s' % self.Ku.exportPublicKey())
         logger.debug('nodeID = %s' % self.nodeID)
-        logger.debug('groupIDr = %s' % self.groupIDr)
-        logger.debug('groupIDu = %s' % self.groupIDu)
         
         self.port, self.clientport = self._getServerConf()
         if serverport != None:
@@ -292,9 +291,16 @@ class FludConfig:
         """
         saves configuration
         """
-        conffile = open(self.fludconfig, "w")
-        self.configParser.write(conffile) 
-        conffile.close()
+        fd, path = tempfile.mkstemp(prefix=".flud-conf-", dir=self.fludhome)
+        try:
+            with os.fdopen(fd, "w") as out:
+                self.configParser.write(out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(path, self.fludconfig)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
 
     def _setconf(self, section, option, value):
         self.configParser.set(section, option, str(value))
@@ -364,12 +370,14 @@ class FludConfig:
             #nodeID = FludCrypto.hashstring(str(pubkey.exportPublicKey()))
             nodeID = pubkey.id()
         
-        try:
-            privgroupID = self.configParser.get("identification",
-                    "groupIDr")[:64]
-        except:
-            privgroupID = 'fludtest' # default groupID hardcoded
-        
+        privgroupID = os.environ.get("FLUD_GROUP_SECRET")
+        if privgroupID is None:
+            privgroupID = self.configParser.get("identification", "groupIDr", raw=True, fallback="")
+        if os.environ.get("FLUD_TEST_MODE") == "1" and privgroupID in ("", "fludtest"):
+            privgroupID = "fludtest"
+        elif len(privgroupID) < 32:
+            raise ValueError("set FLUD_GROUP_SECRET to a shared secret of at least 32 characters")
+
         try:
             pubgroupID = self.configParser.get("identification","groupIDu") 
         except:

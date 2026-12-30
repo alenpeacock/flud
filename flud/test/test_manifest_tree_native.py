@@ -23,7 +23,7 @@ import pytest
 pytest.importorskip("Cryptodome.Cipher")
 
 import flud.FludFileOperations as fileops
-from flud.fencode import fencode
+from flud.fencode import fdecode, fencode
 from flud.protocol.FludCommUtil import getCanonicalIP
 from flud.test._standalone import start_test_node
 
@@ -187,11 +187,14 @@ def test_manifest_tree_survives_reuse_across_separate_event_loops(flud_node):
 
 # --- disaster recovery ----------------------------------------------------
 
-def test_manifest_tree_disaster_recovery(flud_node):
+def test_manifest_tree_disaster_recovery(flud_node, tmp_path):
     config = flud_node.config
 
     async def _scenario():
-        await config.updateManifest("/a/b/c.txt", (b"sK1", 111))
+        source = tmp_path / "c.txt"
+        source.write_bytes(b"recoverable contents")
+        key, _ = await fileops.store_file(flud_node, str(source))
+        await config.updateManifest("/a/b/c.txt", (fdecode(key), 111))
         await config.updateManifest("/a/b", {"path": "/a/b", "mode": 1})
         await config.updateManifest("/a", {"path": "/a", "mode": 2})
         await config.updateManifest("/", {"path": "/", "mode": 3})
@@ -216,10 +219,11 @@ def test_manifest_tree_disaster_recovery(flud_node):
             await config.getFromManifest("/a/b"),
             await config.getFromManifest("/a"),
             await config.getFromManifest("/"),
+            fdecode(key),
         ]
 
-    c_txt, ab, a, root = _run(_scenario())
-    assert c_txt == (b"sK1", 111)
+    c_txt, ab, a, root, key = _run(_scenario())
+    assert c_txt == (key, 111)
     assert ab == {"path": "/a/b", "mode": 1}
     assert a == {"path": "/a", "mode": 2}
     assert root == {"path": "/", "mode": 3}
@@ -346,7 +350,7 @@ def test_manifest_tree_migrates_old_flat_manifest(tmp_path, monkeypatch):
 
 # --- legacy read (old-format bare-CAS pointer still recoverable) ---------
 
-def test_root_pointer_rejects_unsigned_forged_and_stale_writes(flud_node):
+def test_root_pointer_rejects_unsigned_forged_and_stale_writes(flud_node, tmp_path):
     """The manifest root pointer lives under the node's own ID.  Storage
     nodes only accept a pointer signed by the key matching that ID, never
     let an unsigned write replace a signed pointer, and never accept an
@@ -364,7 +368,9 @@ def test_root_pointer_rejects_unsigned_forged_and_stale_writes(flud_node):
         with pytest.raises(LookupError):
             await fileops.retrieve_manifest(node)
 
-        await config.updateManifest("/r/f.txt", (b"sKr", 1))
+        source = tmp_path / "f.txt"
+        source.write_bytes(b"contents")
+        await fileops.store_file(node, str(source))
         published = await fileops.update_manifest(node)
         assert published["fmt"] == 3
         good = config.manifest_cas
@@ -380,6 +386,10 @@ def test_root_pointer_rejects_unsigned_forged_and_stale_writes(flud_node):
         stale = make_root_pointer(config.identity, good["seq"] - 1, good["root"])
         with pytest.raises(Exception):
             await node.client.k_store(key, stale)
+        conflicting = make_root_pointer(config.identity, good["seq"], b"different")
+        with pytest.raises(Exception):
+            await node.client.k_store(key, conflicting)
+        await node.client.k_store(key, good)
         # the real pointer is intact and still recovers the manifest
         node.dht_cache._store.clear()
         recovered = await fileops.retrieve_manifest(node)
@@ -398,7 +408,9 @@ def test_root_pointer_is_republished_after_restart(monkeypatch, tmp_path):
     node = start_test_node()
     try:
         async def _publish():
-            await node.config.updateManifest("/r/f.txt", (b"sKr", 1))
+            source = tmp_path / "restart.txt"
+            source.write_bytes(b"contents")
+            await fileops.store_file(node, str(source))
             return await fileops.update_manifest(node)
         root = _run(_publish())["root"]
         pointer = node.config.manifest_cas
@@ -412,8 +424,7 @@ def test_root_pointer_is_republished_after_restart(monkeypatch, tmp_path):
     node = start_test_node()
     try:
         assert node.config.manifest_cas == pointer
-        with pytest.raises(LookupError):
-            _run(fileops.retrieve_manifest(node))
+        assert _run(fileops.retrieve_manifest(node))["root"] == root
         node.dht_cache._store.clear()
 
         async def _republish():
@@ -448,3 +459,80 @@ def test_manifest_db_tolerates_concurrent_thread_access(flud_node):
 
     nodes, got = _run(_scenario())
     assert got == nodes
+
+
+def test_putm_rechecks_durable_records_and_recovers_wide_directory(flud_node, tmp_path):
+    from flud import FileStore
+
+    node = flud_node
+    source = tmp_path / "source"
+    source.write_bytes(b"inline backup")
+    key, status = _run(fileops.store_file(node, str(source)))
+    assert status["publication"] == "staged"
+
+    async def scenario():
+        st = FileStore.state(node)
+        pub = FileStore.publisher(node)
+        assert not await pub.flush()
+        record = node.rpc_handlers.values._path(fdecode(key))
+        cached = Path(node.config.metadir) / key
+        saved = cached.read_bytes()
+        cached.unlink()
+        os.unlink(record)
+        node.dht_cache._store.clear()
+        with pytest.raises(LookupError):
+            await FileStore.publish_manifest(node)
+        assert node.config.manifest_cas is None
+
+        cached.write_bytes(saved)
+        children = {f"entry-{i:08d}": (fdecode(key), 1) for i in range(600)}
+        root = await node.config.putManifestNode({"meta": None, "children": children})
+        await node.config.setManifestRoot(root)
+        published = await FileStore.publish_manifest(node)
+        assert published["root"] == root
+        assert os.path.isfile(record)
+        node.config._manifest_db.close()
+        node.config._manifest_db = None
+        os.unlink(os.path.join(node.config.metadir, "manifest.db"))
+        node.dht_cache._store.clear()
+        assert (await FileStore.retrieve_manifest(node))["root"] == root
+        assert await node.config.listManifestChildren("/") == children
+
+
+    async def on_runtime():
+        await asyncio.wrap_future(node.async_runtime.submit(scenario()))
+
+    _run(on_runtime())
+
+
+def test_recovery_can_explicitly_load_archived_root_without_rolling_back(
+        flud_node, tmp_path):
+    node = flud_node
+
+    async def scenario():
+        source = tmp_path / "version.txt"
+        source.write_bytes(b"first")
+        await fileops.store_file(node, str(source))
+        old_root = (await fileops.update_manifest(node))["root"]
+        old = node.config.manifest_cas
+        source.write_bytes(b"second")
+        await fileops.store_file(node, str(source))
+        new_root = (await fileops.update_manifest(node))["root"]
+        current = node.config.manifest_cas
+        assert current["seq"] > old["seq"]
+        assert (await fileops.retrieve_manifest(node, old))["root"] == old_root
+        assert node.config.manifest_cas == current
+        await asyncio.wrap_future(node.async_runtime.submit(node._republish_owned_values()))
+        assert (await fileops.retrieve_manifest(node))["root"] == new_root
+
+    _run(scenario())
+
+
+def test_root_sequence_advances_after_clock_rollback(tmp_path, monkeypatch):
+    from flud.protocol import Publisher
+
+    monkeypatch.setattr(Publisher.time, "time", lambda: 1000.0)
+    issued = Publisher.next_seq(str(tmp_path), floor=2_000_000)
+    assert issued == 2_000_001
+    monkeypatch.setattr(Publisher.time, "time", lambda: 10.0)
+    assert Publisher.next_seq(str(tmp_path)) == issued + 1

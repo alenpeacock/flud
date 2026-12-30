@@ -30,6 +30,8 @@ The shipped runtime is asyncio-native.
 
 ## Experimenting
 
+For isolated experiments, set `FLUD_TEST_MODE=1` to allow the built-in test group and unpinned bootstrap.
+
 Start an emulated flud network of N nodes:
 
 ```sh
@@ -53,6 +55,12 @@ Clean out data from all emulated flud nodes:
 ```sh
 clean-fludnodes
 ```
+
+## Recovery credentials
+
+Run `python -m flud.RecoveryCredentials export FLUD_HOME BUNDLE` to write an encrypted recovery bundle. To initialize a fresh Flud home, run `python -m flud.RecoveryCredentials restore BUNDLE NEW_HOME`. The command prompts for the recovery passphrase and creates the new home with the original identity. Start Flud with that home and the pinned gateway, then retrieve the committed manifest. If you have an archived signed root pointer, `getm POINTER_FILE` loads that snapshot into the working manifest while preserving the current committed pointer.
+
+A successful PUTF stages a file for publication. PUTM publishes the complete snapshot and advances its signed root after the metadata replica target is met. `FLUD_METADATA_REPLICA_TARGET` defaults to 12 acknowledgments, bounded by the available target set. Outside test mode, both `FLUD_MIN_METADATA_REPLICAS` and `FLUD_MIN_INDEPENDENT_HOLDERS` default to two.
 
 ## Testing
 

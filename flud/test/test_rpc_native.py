@@ -167,3 +167,100 @@ def test_rpc_small_response_bodies_are_never_lost(tmp_path):
             await server.stop()
 
     _run(scenario())
+
+
+def test_block_namespace_and_ownership(tmp_path):
+    from flud.codec import share_key
+    from flud.protocol.BlockStore import BadKey, BlockStore, QuotaExceeded
+
+    store = BlockStore(str(tmp_path), owner_quota=7)
+    try:
+        for filename in ("blocks.db", "blocks.db-wal", ".state", "blocks.db-shm"):
+            with pytest.raises(BadKey):
+                store.exists(filename)
+            with pytest.raises(BadKey):
+                store.delete(filename, "other")
+        assert (tmp_path / ".state" / "blocks.db").is_file()
+
+        async def chunks():
+            yield b"payload"
+
+        key = share_key(b"payload")
+        assert _run(store.put_stream(key, chunks(), "owner"))
+        assert not store.delete(key, "other")
+
+        async def extra():
+            yield b"x"
+
+        with pytest.raises(QuotaExceeded):
+            _run(store.put_stream(share_key(b"x"), extra(), "owner"))
+        assert not store.exists(share_key(b"x"))
+        assert store.exists(key)
+        assert store.delete(key, "owner")
+    finally:
+        store.close()
+
+
+def test_rpc_body_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(rpc, "MAX_BODY", rpc.CHUNK)
+
+    async def scenario():
+        identity, server, port = await _start_server(tmp_path, _handlers())
+        pool = rpc.PeerPool(NodeIdentity.generate(), "g1", 4242)
+        try:
+            with pytest.raises(rpc.RpcConnectionError):
+                await pool.call("127.0.0.1", port, "upload",
+                        body=b"x" * (rpc.CHUNK + 1), timeout=2,
+                        expected_key=identity.peer_key)
+        finally:
+            await pool.close()
+            await server.stop()
+
+    _run(scenario())
+
+
+def test_recovery_credentials_are_authenticated(tmp_path):
+    from cryptography.exceptions import InvalidTag
+    from flud.FludCrypto import generateKeys
+    from flud.RecoveryCredentials import (decrypt_credentials, encrypt_credentials,
+                                          export_credentials, restore_credentials)
+    from flud.fencode import fdecode, fencode
+
+    identity = NodeIdentity.generate()
+    old = tmp_path / "original"
+    identity.save(old)
+    _, rsa = generateKeys()
+    credentials = rsa.exportPrivateKey()
+    credentials.update(id=old.read_text(), g="a private group secret for recovery")
+    bundle = encrypt_credentials(credentials, "a test recovery passphrase")
+    home = tmp_path / "recovered"
+    assert restore_credentials(home, bundle, "a test recovery passphrase") == identity.node_id
+    assert NodeIdentity.load_or_create(home / "identity.key").node_id == identity.node_id
+    offline = tmp_path / "bundle"
+    export_credentials(home, offline, "a second recovery passphrase")
+    assert restore_credentials(tmp_path / "second", offline.read_text(),
+                               "a second recovery passphrase") == identity.node_id
+    with pytest.raises(FileExistsError):
+        restore_credentials(home, bundle, "a test recovery passphrase")
+
+    raw = bytearray(fdecode(bundle))
+    raw[-1] ^= 1
+    with pytest.raises(InvalidTag):
+        decrypt_credentials(fencode(bytes(raw)), "a test recovery passphrase")
+
+
+def test_required_peer_pin_is_checked_before_dial(tmp_path):
+    async def scenario():
+        identity, server, port = await _start_server(tmp_path, _handlers())
+        pool = rpc.PeerPool(NodeIdentity.generate(), "g1", 4242, require_pin=True)
+        try:
+            with pytest.raises(rpc.PeerKeyMismatch):
+                await pool.get("127.0.0.1", port)
+            assert not server._conns
+            conn = await pool.get("127.0.0.1", port, expected_key=identity.peer_key)
+            assert conn.peer_key == identity.peer_key
+        finally:
+            await pool.close()
+            await server.stop()
+
+    _run(scenario())

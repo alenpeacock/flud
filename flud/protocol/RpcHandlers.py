@@ -8,12 +8,13 @@ parameters.
 Node tuples travel as [host, port, id_hex, pubkey_hex] (see node_to_wire).
 """
 
+import asyncio
 import logging
 import random
 
 from flud.fencode import fencode, fdecode
 from flud.protocol import rpc
-from flud.protocol.BlockStore import BadKey, BlockStore, NotCAS, ValueStore
+from flud.protocol.BlockStore import BadKey, BlockStore, NotCAS, QuotaExceeded, ValueStore
 from flud.protocol.rpc import FileBody
 
 logger = logging.getLogger("flud.server.rpc")
@@ -36,9 +37,10 @@ def node_from_wire(w):
 
 
 def _key_int(value):
-    if isinstance(value, int):
-        return value
-    return int(value, 16)
+    key = value if type(value) is int else int(value, 16)
+    if not 0 <= key < 2**256:
+        raise rpc.RpcBadRequest("invalid DHT key")
+    return key
 
 
 class NodeRpcHandlers:
@@ -127,11 +129,13 @@ class NodeRpcHandlers:
             d = {"b": d["b"], requester: d[requester]}
         return {"id": self.config.nodeID, "value": fencode(d)}
 
-    def _admit(self, key, val):
+    def _admit(self, key, val, owner):
         """Stores one DHT value after the admission check (signed root
         pointers can only be replaced by newer ones signed by the same
         key).  Returns None on success, else the reason it was refused."""
         from flud.protocol.Publisher import check_value_update
+        if not isinstance(val, str) or len(val) > 256 * 1024:
+            return "DHT key or value exceeds size limit"
         try:
             decoded = fdecode(val)
         except Exception as exc:
@@ -139,25 +143,34 @@ class NodeRpcHandlers:
         reason = check_value_update(key, decoded, self.values.get(key))
         if reason:
             return reason
-        self.values.put(key, val)
+        try:
+            self.values.put(key, fencode(decoded), owner)
+        except QuotaExceeded as exc:
+            return str(exc)
         return None
 
     async def store_value(self, conn, args, body):
         self.note_peer(conn)
-        reason = self._admit(_key_int(args["key"]), args["val"])
+        reason = self._admit(_key_int(args["key"]), args["val"], conn.peer_key.id())
         if reason:
             raise rpc.RpcConflict(reason)
+        self.values.sync()
         return {}
 
     async def store_value_many(self, conn, args, body):
         """Batched DHT writes (see protocol/Publisher.py)."""
         self.note_peer(conn)
+        items = args.get("items") or []
+        if not isinstance(items, list) or len(items) > 256:
+            raise rpc.RpcBadRequest("invalid batch size")
         ok = []
-        for item in args.get("items") or []:
+        for item in items:
             try:
-                ok.append(self._admit(_key_int(item[0]), item[1]) is None)
+                ok.append(self._admit(_key_int(item[0]), item[1], conn.peer_key.id()) is None)
             except Exception:
                 ok.append(False)
+        if any(ok):
+            self.values.sync()
         return {"ok": ok}
 
     # -- blocks ----------------------------------------------------------------
@@ -169,10 +182,10 @@ class NodeRpcHandlers:
             created = await self.blocks.put_stream(
                     key, body, conn.peer_key.id(), args.get("metakey"),
                     args.get("meta"))
-        except BadKey as exc:
-            raise rpc.RpcBadRequest(str(exc))
-        except NotCAS as exc:
+        except (BadKey, NotCAS) as exc:
             raise rpc.RpcConflict(str(exc))
+        except QuotaExceeded as exc:
+            raise rpc.RpcBadRequest(str(exc))
         return {"created": created}
 
     async def get_block(self, conn, args, body):
@@ -192,13 +205,19 @@ class NodeRpcHandlers:
         try:
             if not self.blocks.exists(key):
                 raise rpc.RpcNotFound("not storing %s" % key)
-            digest = self.blocks.hash_range(key, int(args.get("offset", 0)),
+            digest = await asyncio.to_thread(self.blocks.hash_range, key,
+                    int(args.get("offset", 0)),
                     int(args.get("length", 0)))
         except BadKey as exc:
+            if not self.blocks.valid_key(key):
+                raise rpc.RpcNotFound("unknown block")
             raise rpc.RpcBadRequest(str(exc))
         if args.get("meta") is not None and args.get("metakey") is not None:
-            self.blocks.add_owner(key, conn.peer_key.id(), args["metakey"],
-                    args["meta"])
+            try:
+                self.blocks.add_owner(key, conn.peer_key.id(), args["metakey"],
+                        args["meta"])
+            except QuotaExceeded as exc:
+                raise rpc.RpcBadRequest(str(exc))
         return {"hash": digest}
 
     async def delete_block(self, conn, args, body):

@@ -174,3 +174,10 @@ def fresh_cluster(tmp_path):
         yield cluster
     finally:
         _stop_nodes(cluster.nodes)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _allow_test_group():
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("FLUD_TEST_MODE", "1")
+        yield
